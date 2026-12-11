@@ -1,0 +1,29 @@
+[package]
+name = "blackbox-proxy"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+async-stream.workspace = true
+axum.workspace = true
+base64.workspace = true
+blackbox-core.workspace = true
+blackbox-store.workspace = true
+brotli.workspace = true
+flate2.workspace = true
+futures-util.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["sync"] }
+tokio-util.workspace = true
+tracing.workspace = true
+zstd.workspace = true
+
+[dev-dependencies]
+tokio-tungstenite.workspace = true
+tokio = { workspace = true, features = ["net", "time"] }
+sqlx.workspace = true

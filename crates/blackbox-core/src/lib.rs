@@ -1,0 +1,177 @@
+//! Serializable types shared by the recorder, its API, and the timeline.
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+/// Times throughout the timeline are Unix milliseconds.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Session {
+    pub id: i64,
+    pub name: String,
+    pub created_at_ms: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Branch {
+    pub id: i64,
+    pub session_id: i64,
+    pub name: String,
+    pub fork_event_id: Option<i64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Event {
+    pub id: i64,
+    pub session_id: i64,
+    pub branch_id: i64,
+    pub created_at_ms: i64,
+    pub kind: EventKind,
+    pub snapshot_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http: Option<HttpMetadata>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HttpMetadata {
+    pub method: String,
+    pub path_and_query: String,
+    pub content_type: Option<String>,
+    pub content_encoding: Option<String>,
+    /// False when the body ended with a transport error or cancellation.
+    pub complete: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum EventKind {
+    Request {
+        provider: String,
+        body: Value,
+    },
+    Response {
+        request_id: i64,
+        status: u16,
+        body: Value,
+        usage: Option<TokenUsage>,
+    },
+    Snapshot,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TokenUsage {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cost_usd_micros: Option<u64>,
+}
+
+/// Keys are UTF-8 paths relative to the workspace, using '/' as separator.
+/// Sorted entries give the manifest a reproducible content address.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotManifest {
+    pub entries: BTreeMap<String, SnapshotEntry>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum SnapshotEntry {
+    Directory,
+    File {
+        hash: String,
+        size: u64,
+        /// Unix rwx permission bits when captured on Unix.
+        mode: Option<u32>,
+    },
+    Symlink {
+        target: String,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+pub enum WsMessage {
+    SessionCreated(Session),
+    BranchCreated(Branch),
+    EventLogged(Event),
+}
+
+/// Historical changes from `base_id` (an empty tree if absent) to `snapshot_id`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotDiff {
+    pub snapshot_id: String,
+    pub base_id: Option<String>,
+    pub changes: Vec<FileDiff>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileDiff {
+    pub path: String,
+    pub change: ChangeKind,
+    pub before: Option<SnapshotEntry>,
+    pub after: Option<SnapshotEntry>,
+    /// Unified diff for UTF-8 text. Binary, large, and metadata-only changes
+    /// retain their manifest entries even when there is no inline patch.
+    pub patch: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChangeKind {
+    Added,
+    Modified,
+    Deleted,
+}
+
+/// A durable capture occurrence. Equal workspace contents share a manifest ID.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotRecord {
+    pub id: i64,
+    pub snapshot_id: String,
+    pub label: String,
+    pub created_at_ms: i64,
+}
+
+pub const PRE_REWIND_SAFETY: &str = "pre_rewind_safety";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn domain_values_round_trip_through_the_wire_format() {
+        let event = Event {
+            id: 2,
+            session_id: 1,
+            branch_id: 1,
+            created_at_ms: 123,
+            http: None,
+            kind: EventKind::Response {
+                request_id: 1,
+                status: 200,
+                body: json!({"text":"ok"}),
+                usage: Some(TokenUsage {
+                    input_tokens: 2,
+                    output_tokens: 1,
+                    cost_usd_micros: None,
+                }),
+            },
+            snapshot_id: Some("snapshot".into()),
+        };
+        let message = WsMessage::EventLogged(event);
+        let wire = serde_json::to_value(&message).unwrap();
+        assert_eq!(wire["type"], "event_logged");
+        assert_eq!(wire["data"]["kind"]["type"], "response");
+        assert_eq!(serde_json::from_value::<WsMessage>(wire).unwrap(), message);
+        let diff = FileDiff {
+            path: "empty".into(),
+            change: ChangeKind::Added,
+            before: None,
+            after: Some(SnapshotEntry::Directory),
+            patch: None,
+        };
+        let encoded = serde_json::to_value(&diff).unwrap();
+        assert_eq!(encoded["after"]["type"], "directory");
+        assert_eq!(serde_json::from_value::<FileDiff>(encoded).unwrap(), diff);
+    }
+}

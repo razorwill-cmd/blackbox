@@ -1,0 +1,526 @@
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
+use tokio::sync::broadcast;
+
+use blackbox_core::{
+    Branch, Event, EventKind, HttpMetadata, Session, SnapshotManifest, SnapshotRecord, WsMessage,
+};
+use sqlx::{
+    Row, SqlitePool,
+    sqlite::{SqliteConnectOptions, SqliteJournalMode, SqliteRow, SqliteSynchronous},
+    types::Json,
+};
+
+use crate::{Error, Result, checked_dir, exclusive_lock, state_dir};
+
+/// Lightweight post-commit notifications shared by all clones of this store.
+#[derive(Clone, Debug)]
+pub enum StoreChange {
+    SessionCreated(Session),
+    BranchCreated(Branch),
+    EventLogged { session_id: i64, event_id: i64 },
+}
+
+#[derive(Clone)]
+pub struct Store {
+    pool: SqlitePool,
+    root: PathBuf,
+    changes: broadcast::Sender<StoreChange>,
+}
+
+impl Store {
+    pub async fn open(root: impl AsRef<Path>) -> Result<Self> {
+        Self::connect(root.as_ref().to_owned(), true).await
+    }
+
+    /// Open a recording without creating a project store or an empty database.
+    pub async fn open_existing(root: impl AsRef<Path>) -> Result<Self> {
+        Self::connect(root.as_ref().to_owned(), false).await
+    }
+
+    async fn connect(root: PathBuf, create: bool) -> Result<Self> {
+        let dir = tokio::task::spawn_blocking(move || {
+            if create {
+                state_dir(&root)
+            } else {
+                checked_dir(root.canonicalize()?.join(".blackbox"))
+            }
+        })
+        .await??;
+        // SQLite's SQLx migration lock is a no-op. Serialize startup across processes.
+        let _schema_lock = exclusive_lock(dir.join("schema.lock")).await?;
+        let options = SqliteConnectOptions::new()
+            .filename(dir.join("history.sqlite3"))
+            .create_if_missing(create)
+            .foreign_keys(true)
+            .journal_mode(SqliteJournalMode::Wal)
+            .synchronous(SqliteSynchronous::Full)
+            .busy_timeout(Duration::from_secs(10));
+        let pool = SqlitePool::connect_with(options).await?;
+        sqlx::migrate!("../../migrations").run(&pool).await?;
+        Ok(Self {
+            pool,
+            root: dir
+                .parent()
+                .expect("state directory has a project parent")
+                .into(),
+            changes: broadcast::Sender::new(256),
+        })
+    }
+
+    pub fn project_root(&self) -> &Path {
+        &self.root
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<StoreChange> {
+        self.changes.subscribe()
+    }
+
+    pub async fn live_cursor(&self) -> Result<i64> {
+        Ok(
+            sqlx::query_scalar("SELECT COALESCE(MAX(sequence), 0) FROM live_changes")
+                .fetch_one(&self.pool)
+                .await?,
+        )
+    }
+
+    /// Fetch one committed change from any writer, without copying event bodies into the journal.
+    pub async fn next_live_change(&self, after: i64) -> Result<Option<(i64, WsMessage)>> {
+        Ok(sqlx::query(
+            "SELECT l.sequence, l.session, l.branch,
+                    COALESCE(s.id, b.id, e.id) AS id, COALESCE(s.name, b.name) AS name,
+                    COALESCE(s.created_at_ms, e.created_at_ms) AS created_at_ms,
+                    COALESCE(b.session_id, e.session_id) AS session_id, b.fork_event_id,
+                    e.branch_id, e.kind, e.snapshot_id, e.http
+             FROM live_changes l
+             LEFT JOIN sessions s ON s.id = l.session
+             LEFT JOIN branches b ON b.id = l.branch
+             LEFT JOIN events e ON e.id = l.event
+             WHERE l.sequence > ? ORDER BY l.sequence LIMIT 1",
+        )
+        .bind(after)
+        .try_map(|row: SqliteRow| {
+            let seq = row.try_get("sequence")?;
+            let message = if row.try_get::<Option<i64>, _>("session")?.is_some() {
+                WsMessage::SessionCreated(session_row(row)?)
+            } else if row.try_get::<Option<i64>, _>("branch")?.is_some() {
+                WsMessage::BranchCreated(branch_row(row)?)
+            } else {
+                WsMessage::EventLogged(event_row(row)?)
+            };
+            Ok((seq, message))
+        })
+        .fetch_optional(&self.pool)
+        .await?)
+    }
+
+    pub async fn session(&self, id: i64) -> Result<Session> {
+        Ok(sqlx::query("SELECT * FROM sessions WHERE id = ?")
+            .bind(id)
+            .try_map(session_row)
+            .fetch_one(&self.pool)
+            .await?)
+    }
+
+    pub async fn event(&self, session_id: i64, event_id: i64) -> Result<Event> {
+        Ok(
+            sqlx::query("SELECT * FROM events WHERE session_id = ? AND id = ?")
+                .bind(session_id)
+                .bind(event_id)
+                .try_map(event_row)
+                .fetch_one(&self.pool)
+                .await?,
+        )
+    }
+
+    pub async fn event_snapshot_id(
+        &self,
+        session_id: i64,
+        event_id: i64,
+    ) -> Result<Option<String>> {
+        Ok(
+            sqlx::query_scalar("SELECT snapshot_id FROM events WHERE session_id = ? AND id = ?")
+                .bind(session_id)
+                .bind(event_id)
+                .fetch_one(&self.pool)
+                .await?,
+        )
+    }
+
+    /// Restore the snapshot linked to this event in this project's history.
+    pub async fn rewind(&self, session_id: i64, event_id: i64) -> Result<String> {
+        Ok(self.rewind_with_safety(session_id, event_id).await?.0)
+    }
+
+    pub async fn rewind_with_safety(
+        &self,
+        session_id: i64,
+        event_id: i64,
+    ) -> Result<(String, SnapshotRecord)> {
+        let id = self
+            .event_snapshot_id(session_id, event_id)
+            .await?
+            .ok_or(Error::NoSnapshot {
+                session_id,
+                event_id,
+            })?;
+        let manifest = self.load_snapshot(&id).await?;
+        let safety = self.restore_workspace(&manifest, None).await?;
+        Ok((id, safety))
+    }
+
+    /// The baseline for a content address is its first recorded occurrence's
+    /// preceding snapshot on that branch, or its fork point on a new branch.
+    pub async fn previous_snapshot(&self, id: &str) -> Result<Option<String>> {
+        Ok(sqlx::query_scalar(
+            "WITH target AS (SELECT id, branch_id FROM events WHERE snapshot_id = ? ORDER BY id LIMIT 1)
+             SELECT snapshot_id FROM events, target
+             WHERE events.snapshot_id IS NOT NULL AND
+               ((events.branch_id = target.branch_id AND events.id < target.id) OR
+                 events.id = (SELECT fork_event_id FROM branches WHERE id = target.branch_id))
+             ORDER BY events.id DESC LIMIT 1"
+        ).bind(id).fetch_optional(&self.pool).await?)
+    }
+
+    /// A new session and its main branch become visible together.
+    pub async fn create_session(&self, name: &str) -> Result<(Session, Branch)> {
+        let mut tx = self.pool.begin().await?;
+        let session = sqlx::query("INSERT INTO sessions(name) VALUES (?) RETURNING *")
+            .bind(name)
+            .try_map(session_row)
+            .fetch_one(&mut *tx)
+            .await?;
+        let branch =
+            sqlx::query("INSERT INTO branches(session_id, name) VALUES (?, 'main') RETURNING *")
+                .bind(session.id)
+                .try_map(branch_row)
+                .fetch_one(&mut *tx)
+                .await?;
+        tx.commit().await?;
+        let _ = self
+            .changes
+            .send(StoreChange::SessionCreated(session.clone()));
+        let _ = self
+            .changes
+            .send(StoreChange::BranchCreated(branch.clone()));
+        Ok((session, branch))
+    }
+
+    pub async fn sessions(&self) -> Result<Vec<Session>> {
+        Ok(sqlx::query("SELECT * FROM sessions ORDER BY id")
+            .try_map(session_row)
+            .fetch_all(&self.pool)
+            .await?)
+    }
+
+    pub async fn branches(&self, session_id: i64) -> Result<Vec<Branch>> {
+        Ok(
+            sqlx::query("SELECT * FROM branches WHERE session_id = ? ORDER BY id")
+                .bind(session_id)
+                .try_map(branch_row)
+                .fetch_all(&self.pool)
+                .await?,
+        )
+    }
+
+    pub async fn rename_session(&self, id: i64, name: &str) -> Result<Session> {
+        Ok(
+            sqlx::query("UPDATE sessions SET name = ? WHERE id = ? RETURNING *")
+                .bind(name)
+                .bind(id)
+                .try_map(session_row)
+                .fetch_one(&self.pool)
+                .await?,
+        )
+    }
+
+    pub async fn delete_session(&self, id: i64) -> Result<()> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        sqlx::query("UPDATE branches SET fork_event_id = NULL WHERE session_id = ?")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM events WHERE session_id = ?")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM branches WHERE session_id = ?")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM sessions WHERE id = ? RETURNING id")
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub async fn create_branch(
+        &self,
+        session_id: i64,
+        name: &str,
+        fork_event_id: Option<i64>,
+    ) -> Result<Branch> {
+        let branch = sqlx::query(
+            "INSERT INTO branches(session_id,name,fork_event_id) VALUES (?,?,?) RETURNING *",
+        )
+        .bind(session_id)
+        .bind(name)
+        .bind(fork_event_id)
+        .try_map(branch_row)
+        .fetch_one(&self.pool)
+        .await?;
+        let _ = self
+            .changes
+            .send(StoreChange::BranchCreated(branch.clone()));
+        Ok(branch)
+    }
+
+    pub async fn branch(&self, session_id: i64, id: i64) -> Result<Branch> {
+        Ok(
+            sqlx::query("SELECT * FROM branches WHERE session_id = ? AND id = ?")
+                .bind(session_id)
+                .bind(id)
+                .try_map(branch_row)
+                .fetch_one(&self.pool)
+                .await?,
+        )
+    }
+
+    pub async fn rename_branch(&self, session_id: i64, id: i64, name: &str) -> Result<Branch> {
+        Ok(
+            sqlx::query("UPDATE branches SET name = ? WHERE session_id = ? AND id = ? RETURNING *")
+                .bind(name)
+                .bind(session_id)
+                .bind(id)
+                .try_map(branch_row)
+                .fetch_one(&self.pool)
+                .await?,
+        )
+    }
+
+    /// Remove the branch and its events atomically. Foreign keys protect fork points still in use.
+    pub async fn delete_branch(&self, session_id: i64, id: i64) -> Result<()> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        sqlx::query("DELETE FROM events WHERE session_id = ? AND branch_id = ?")
+            .bind(session_id)
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM branches WHERE session_id = ? AND id = ? RETURNING id")
+            .bind(session_id)
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub async fn update_event(
+        &self,
+        session_id: i64,
+        id: i64,
+        kind: EventKind,
+        snapshot_id: Option<&str>,
+    ) -> Result<Event> {
+        Ok(sqlx::query("UPDATE events SET kind = ?, snapshot_id = ? WHERE session_id = ? AND id = ? RETURNING *")
+            .bind(Json(kind)).bind(snapshot_id).bind(session_id).bind(id).try_map(event_row).fetch_one(&self.pool).await?)
+    }
+
+    pub async fn delete_event(&self, session_id: i64, id: i64) -> Result<()> {
+        sqlx::query("DELETE FROM events WHERE session_id = ? AND id = ? RETURNING id")
+            .bind(session_id)
+            .bind(id)
+            .fetch_one(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn log_event(
+        &self,
+        session_id: i64,
+        branch_id: i64,
+        kind: EventKind,
+        snapshot_id: Option<&str>,
+    ) -> Result<Event> {
+        let event = sqlx::query("INSERT INTO events(session_id, branch_id, kind, snapshot_id) VALUES (?, ?, ?, ?) RETURNING *")
+            .bind(session_id).bind(branch_id).bind(Json(kind)).bind(snapshot_id)
+            .try_map(event_row).fetch_one(&self.pool).await?;
+        let _ = self.changes.send(StoreChange::EventLogged {
+            session_id,
+            event_id: event.id,
+        });
+        Ok(event)
+    }
+
+    /// Append a completed HTTP capture. Large bodies are serialized off the
+    /// async executor and only the new row ID is read back from SQLite.
+    pub async fn log_http_event(
+        &self,
+        session_id: i64,
+        branch_id: i64,
+        kind: EventKind,
+        http: HttpMetadata,
+    ) -> Result<i64> {
+        self.log_http_event_with_snapshot(session_id, branch_id, kind, http, None)
+            .await
+    }
+
+    pub async fn log_http_event_with_snapshot(
+        &self,
+        session_id: i64,
+        branch_id: i64,
+        kind: EventKind,
+        http: HttpMetadata,
+        snapshot_id: Option<&str>,
+    ) -> Result<i64> {
+        let encoded = tokio::task::spawn_blocking(move || serde_json::to_string(&kind)).await??;
+        let id = sqlx::query_scalar("INSERT INTO events(session_id, branch_id, kind, http, snapshot_id) VALUES (?, ?, ?, ?, ?) RETURNING id")
+            .bind(session_id).bind(branch_id).bind(encoded).bind(Json(http)).bind(snapshot_id)
+            .fetch_one(&self.pool).await?;
+        let _ = self.changes.send(StoreChange::EventLogged {
+            session_id,
+            event_id: id,
+        });
+        Ok(id)
+    }
+
+    pub async fn events(&self, session_id: i64) -> Result<Vec<Event>> {
+        Ok(
+            sqlx::query("SELECT * FROM events WHERE session_id = ? ORDER BY id")
+                .bind(session_id)
+                .try_map(event_row)
+                .fetch_all(&self.pool)
+                .await?,
+        )
+    }
+
+    pub async fn save_snapshot(&self, manifest: &SnapshotManifest) -> Result<String> {
+        Ok(self
+            .record_capture(manifest, "checkpoint")
+            .await?
+            .snapshot_id)
+    }
+
+    pub(crate) async fn record_capture(
+        &self,
+        manifest: &SnapshotManifest,
+        label: &str,
+    ) -> Result<SnapshotRecord> {
+        let mut tx = self.pool.begin().await?;
+        let record = insert_capture(&mut tx, manifest, label).await?;
+        tx.commit().await?;
+        Ok(record)
+    }
+
+    pub(crate) async fn record_checkpoint(
+        &self,
+        manifest: &SnapshotManifest,
+        session_id: i64,
+        branch_id: i64,
+        label: &str,
+    ) -> Result<(SnapshotRecord, Event)> {
+        let mut tx = self.pool.begin().await?;
+        let record = insert_capture(&mut tx, manifest, label).await?;
+        let event = sqlx::query("INSERT INTO events(session_id, branch_id, kind, snapshot_id) VALUES (?, ?, ?, ?) RETURNING *")
+            .bind(session_id).bind(branch_id).bind(Json(EventKind::Snapshot)).bind(&record.snapshot_id)
+            .try_map(event_row).fetch_one(&mut *tx).await?;
+        tx.commit().await?;
+        let _ = self.changes.send(StoreChange::EventLogged {
+            session_id,
+            event_id: event.id,
+        });
+        Ok((record, event))
+    }
+
+    pub async fn recent_captures(&self, limit: u32) -> Result<Vec<SnapshotRecord>> {
+        Ok(
+            sqlx::query("SELECT * FROM snapshot_history ORDER BY id DESC LIMIT ?")
+                .bind(limit)
+                .try_map(record_row)
+                .fetch_all(&self.pool)
+                .await?,
+        )
+    }
+
+    pub async fn snapshot_history(&self) -> Result<Vec<SnapshotRecord>> {
+        Ok(sqlx::query("SELECT * FROM snapshot_history ORDER BY id")
+            .try_map(record_row)
+            .fetch_all(&self.pool)
+            .await?)
+    }
+
+    pub async fn load_snapshot(&self, id: &str) -> Result<SnapshotManifest> {
+        let Json(manifest) = sqlx::query_scalar("SELECT manifest FROM snapshots WHERE id = ?")
+            .bind(id)
+            .fetch_one(&self.pool)
+            .await?;
+        Ok(manifest)
+    }
+}
+
+async fn insert_capture(
+    conn: &mut sqlx::SqliteConnection,
+    manifest: &SnapshotManifest,
+    label: &str,
+) -> Result<SnapshotRecord> {
+    let encoded = serde_json::to_string(manifest)?;
+    let id = blake3::hash(encoded.as_bytes()).to_hex().to_string();
+    sqlx::query("INSERT INTO snapshots(id, manifest) VALUES (?, ?) ON CONFLICT(id) DO NOTHING")
+        .bind(&id)
+        .bind(encoded)
+        .execute(&mut *conn)
+        .await?;
+    let record =
+        sqlx::query("INSERT INTO snapshot_history(snapshot_id,label) VALUES (?,?) RETURNING *")
+            .bind(id)
+            .bind(label)
+            .try_map(record_row)
+            .fetch_one(&mut *conn)
+            .await?;
+    Ok(record)
+}
+
+fn session_row(row: SqliteRow) -> sqlx::Result<Session> {
+    Ok(Session {
+        id: row.try_get("id")?,
+        name: row.try_get("name")?,
+        created_at_ms: row.try_get("created_at_ms")?,
+    })
+}
+
+fn branch_row(row: SqliteRow) -> sqlx::Result<Branch> {
+    Ok(Branch {
+        id: row.try_get("id")?,
+        session_id: row.try_get("session_id")?,
+        name: row.try_get("name")?,
+        fork_event_id: row.try_get("fork_event_id")?,
+    })
+}
+
+fn event_row(row: SqliteRow) -> sqlx::Result<Event> {
+    let Json(kind) = row.try_get("kind")?;
+    Ok(Event {
+        id: row.try_get("id")?,
+        session_id: row.try_get("session_id")?,
+        branch_id: row.try_get("branch_id")?,
+        created_at_ms: row.try_get("created_at_ms")?,
+        kind,
+        snapshot_id: row.try_get("snapshot_id")?,
+        http: row
+            .try_get::<Option<Json<HttpMetadata>>, _>("http")?
+            .map(|value| value.0),
+    })
+}
+
+fn record_row(row: SqliteRow) -> sqlx::Result<SnapshotRecord> {
+    Ok(SnapshotRecord {
+        id: row.try_get("id")?,
+        snapshot_id: row.try_get("snapshot_id")?,
+        label: row.try_get("label")?,
+        created_at_ms: row.try_get("created_at_ms")?,
+    })
+}

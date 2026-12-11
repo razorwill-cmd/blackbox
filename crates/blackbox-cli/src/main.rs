@@ -1,0 +1,146 @@
+mod assets;
+
+use std::path::PathBuf;
+
+use anyhow::{Context, Result};
+use blackbox_mcp::{
+    Blackbox,
+    sdk::{ServiceExt, service::QuitReason, transport::stdio},
+};
+use clap::{Parser, Subcommand};
+
+#[derive(Parser)]
+#[command(
+    name = "blackbox",
+    version,
+    about = "Time-travel flight recorder for coding agents"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Start the loopback recording proxy and history API.
+    Start {
+        #[arg(long, default_value_t = 8787)]
+        port: u16,
+        #[arg(long, default_value = ".")]
+        project: PathBuf,
+        #[arg(long, default_value = "https://api.openai.com")]
+        openai_upstream: String,
+        #[arg(long, default_value = "https://api.anthropic.com")]
+        anthropic_upstream: String,
+        #[arg(long, default_value = "http://127.0.0.1:8080")]
+        llama_upstream: String,
+    },
+    /// Serve the project's checkpoints over MCP on stdin and stdout.
+    Mcp {
+        #[arg(long, default_value = ".")]
+        project: PathBuf,
+    },
+    /// Restore an event's checkpoint after saving the current workspace.
+    Rewind {
+        session_id: i64,
+        event_id: i64,
+        #[arg(long, default_value = ".")]
+        project: PathBuf,
+    },
+    /// Restore a snapshot by hash, such as the safety hash printed by rewind.
+    Restore {
+        snapshot_id: String,
+        #[arg(long, default_value = ".")]
+        project: PathBuf,
+    },
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_ansi(false)
+        .init();
+    match Cli::parse().command {
+        Command::Start {
+            port,
+            project,
+            openai_upstream,
+            anthropic_upstream,
+            llama_upstream,
+        } => {
+            let proxy = blackbox_proxy::RecordingProxy::new(blackbox_proxy::Upstreams {
+                openai: &openai_upstream,
+                anthropic: &anthropic_upstream,
+                llama: &llama_upstream,
+            })?;
+            let listener =
+                tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await?;
+            let store = blackbox_store::Store::open(project).await?;
+            let (session, branch) = store.create_session("Proxy").await?;
+            let app = proxy
+                .router(store, &branch)
+                .fallback(axum::routing::get(assets::serve));
+            tracing::info!(address = %listener.local_addr()?, session_id = session.id, "Blackbox proxy listening");
+            let result = axum::serve(listener, app)
+                .with_graceful_shutdown(async {
+                    let _ = tokio::signal::ctrl_c().await;
+                })
+                .await;
+            proxy.finish().await;
+            result?;
+        }
+        Command::Rewind {
+            session_id,
+            event_id,
+            project,
+        } => {
+            let store = blackbox_store::Store::open_existing(&project)
+                .await
+                .with_context(|| format!("opening the recording in {}", project.display()))?;
+            let (snapshot_id, safety) = store
+                .rewind_with_safety(session_id, event_id)
+                .await
+                .with_context(|| format!("restoring event {event_id} in session {session_id}"))?;
+            println!("Restored snapshot {snapshot_id} for session {session_id}, event {event_id}.");
+            println!("pre_rewind_safety {}", safety.snapshot_id);
+        }
+        Command::Restore {
+            snapshot_id,
+            project,
+        } => {
+            let store = blackbox_store::Store::open_existing(&project)
+                .await
+                .with_context(|| format!("opening the recording in {}", project.display()))?;
+            let manifest = match store.load_snapshot(&snapshot_id).await {
+                Err(e) if e.is_not_found() => {
+                    anyhow::bail!(
+                        "no snapshot {snapshot_id} is recorded in {}",
+                        project.display()
+                    )
+                }
+                result => result.with_context(|| format!("loading snapshot {snapshot_id}"))?,
+            };
+            let safety = store
+                .restore_workspace(&manifest, None)
+                .await
+                .with_context(|| format!("restoring snapshot {snapshot_id}"))?;
+            println!("Restored snapshot {snapshot_id}.");
+            println!("pre_rewind_safety {}", safety.snapshot_id);
+        }
+        Command::Mcp { project } => {
+            let server = Blackbox::open(&project)
+                .await
+                .with_context(|| format!("opening Blackbox project {}", project.display()))?;
+            tracing::info!(project = %project.display(), "starting Blackbox MCP server");
+            let service = server
+                .serve(stdio())
+                .await
+                .context("initializing MCP over stdio")?;
+            if let QuitReason::JoinError(error) = service.waiting().await? {
+                return Err(error).context("MCP service task failed");
+            }
+        }
+    }
+    Ok(())
+}

@@ -1,0 +1,101 @@
+# Blackbox
+
+Blackbox records coding-agent traffic and workspace checkpoints in one executable. Its Leptos dashboard, HTTP proxy, and stdio MCP server share the project history.
+
+## Build the dashboard and executable
+
+From the workspace root, with Rust and Trunk installed:
+
+```sh
+rustup target add wasm32-unknown-unknown
+(cd crates/blackbox-ui && trunk build --release --locked)
+cargo build --release --locked
+./target/release/blackbox start --project . --port 8787
+```
+
+Open [the dashboard](http://127.0.0.1:8787/) in a browser. Trunk generates the assets in `crates/blackbox-ui/dist/`; rebuilding the CLI embeds them with `rust-embed`. You can copy the binary to another directory and run it by itself.
+
+The four cards summarize the selected session. Use the event-type buttons or click a branch name to filter the timeline. Click a node or move the scrubber to inspect a historical event. **Follow latest** tracks incoming events. The inspector shows event metadata, JSON, and file changes. **Rewind workspace** asks you to confirm the selected event and displays the recovery snapshot ID once the restore completes.
+
+## Run the recording proxy
+
+```sh
+cargo run -p blackbox-cli -- start --project . --port 8787
+```
+
+Each start creates a recording session and main branch. Point your agent at the matching local API base and keep using its usual provider credentials.
+
+| Client | Local API base | Upstream override |
+| --- | --- | --- |
+| OpenAI SDK | `http://127.0.0.1:8787/openai/v1` | `--openai-upstream` |
+| Anthropic SDK | `http://127.0.0.1:8787/anthropic` | `--anthropic-upstream` |
+| llama.cpp with an OpenAI-compatible client | `http://127.0.0.1:8787/llama/v1` | `--llama-upstream` |
+
+Upstream flags take an HTTP(S) root. The defaults are `https://api.openai.com`, `https://api.anthropic.com`, and `http://127.0.0.1:8080`. The last route also forwards native llama.cpp paths such as `/llama/completion`.
+
+For generation requests, Blackbox inspects the submitted body before contacting the provider. It commits one `pre_tool_call` checkpoint per tool-enabled turn, even when the model ultimately replies with text. Calls in the same turn share that checkpoint. The checkpoint, request, and response events reference the same manifest. Blackbox also takes a checkpoint when an inference payload cannot be inspected. A checkpoint failure stops dispatch. Checkpoint time is part of request startup.
+
+Once the upstream responds, each body chunk goes straight to the HTTP client. A background task records a copy and spills large captures to an anonymous temporary file. Final JSON encoding and persistence use memory proportional to the recorded exchange. Interrupted streams carry `http.complete: false`. Token counts come from reported usage, so they may be absent. Set `stream_options.include_usage` on compatible OpenAI requests when you need streaming totals.
+
+### History API
+
+| Method | Path | Result |
+| --- | --- | --- |
+| GET / POST | `/api/sessions` | List sessions, or create one with `{"name":"experiment"}` |
+| GET | `/api/sessions/{id}/branches` | Branches in the session |
+| GET / POST | `/api/sessions/{id}/events` | List events, or capture a manual checkpoint with `{"branch_id":1}` |
+| GET | `/api/snapshots/{id}/diff` | Historical file diffs. Use `?base={snapshot_id}` for an explicit baseline or `?base=` for an empty tree |
+| POST | `/api/sessions/{id}/rewind/{event_id}` | Restore the event's manifest and return the full pre-rewind safety snapshot ID |
+| WebSocket | `/ws` | New sessions, branches, and events in database commit order from the proxy and MCP writers |
+
+Connect the WebSocket before loading history and deduplicate by ID when merging live and historical rows. The server binds to loopback and accepts same-origin browser requests.
+
+## Use with Claude Code
+
+After building the dashboard and executable, register the MCP server from the project you want Blackbox to record. For this checkout:
+
+```sh
+claude mcp add --scope local --transport stdio blackbox -- "$PWD/target/release/blackbox" mcp --project "$PWD"
+claude mcp get blackbox
+```
+
+Claude Code launches Blackbox when it connects. The local registration applies to this project and user. To record a different workspace, run the registration from that workspace with the absolute path to the built binary. Other stdio clients can launch `blackbox mcp --project .` directly. Stdout carries newline-delimited JSON-RPC, and diagnostics go to stderr.
+
+| MCP tool | Arguments | Result |
+| --- | --- | --- |
+| `blackbox_checkpoint` | Optional `label` | Snapshot hash, event ID, session ID, and branch ID |
+| `blackbox_diff` | `from_snapshot_id`, `to_snapshot_id` | File changes and unified text patches from the first snapshot to the second |
+| `blackbox_branch` | `name`, optional `from_event_id` | Creates and selects a recording branch at the specified event or the active branch tip |
+| `blackbox_rewind` | `snapshot_id`, optional `only_files` array of relative paths | Restores the selection and returns the full pre-rewind `safety_snapshot_id` |
+| `blackbox_status` | None | Active recording cursor and the 20 most recent project captures, newest first |
+
+Each connection starts a recording session on its first checkpoint or branch operation. Branching changes where subsequent checkpoints are logged. Use rewind to change the files on disk. Snapshot hashes work across connections. To undo a rewind, pass its `safety_snapshot_id` to `blackbox_rewind` as the `snapshot_id`. Tool execution failures return explanatory text with `isError: true`, so the agent can correct its request on the same connection.
+
+## Rewind from the CLI
+
+Run `blackbox rewind <session_id> <event_id>` from the recorded project, or pass `--project <path>` from another directory. Use the numeric IDs shown in the dashboard. The command opens the existing recording directly and works with the proxy stopped.
+
+On success, it prints the restored snapshot hash and the `pre_rewind_safety` hash for the workspace just before the rewind. To recover those edits, run `blackbox restore <safety_hash>`, or pass the hash as `snapshot_id` to the `blackbox_rewind` MCP tool in the same project.
+
+`blackbox restore <snapshot_id>` restores any recorded snapshot by its full hash and accepts the same `--project` option. It also saves the current workspace first and prints a new `pre_rewind_safety` hash, so an undo can itself be undone. An unknown hash leaves the files untouched.
+
+## Storage and recovery
+
+`Store::open(project)` migrates `.blackbox/history.sqlite3`, enables WAL and foreign keys, and serializes schema initialization across processes. The original two migrations retain their checksums. Migration 0003 adds history indexes and a capture journal.
+
+`snapshot_workspace(root).await` stores a deterministic manifest and compressed, content-addressed objects. The walker includes dotfiles and empty directories, honors project .gitignore rules, and excludes Git and Blackbox metadata. Paths and link targets use UTF-8. Unix snapshots preserve file rwx bits and symbolic links.
+
+`restore_workspace(root, &manifest, only_files).await` returns a `SnapshotRecord` for the complete pre-rewind workspace. The store verifies the recovery blobs and commits the manifest with the label `pre_rewind_safety` before changing project files. Use `Store::snapshot_history` to find the receipt after restart and `load_snapshot(&receipt.snapshot_id)` to retrieve its manifest. Identical snapshots reuse blobs and manifests but retain separate capture receipts.
+
+Pass `None` for a full rewind or `Some(&[PathBuf])` for selected relative paths. A directory selects its subtree. Unselected ancestors may be created to reach a selected path. An existing file or symlink blocking an unselected ancestor causes the rewind to fail. Ignored paths that would be overwritten also block the rewind.
+
+`Store::diff_snapshots(&from, &to).await` compares stored manifests and blobs. It returns added, deleted, and modified entries with unified patches for changed UTF-8 text up to 1 MiB per file. Binary and metadata-only changes retain their before/after entries.
+
+Recorder processes coordinate filesystem operations through a shared advisory lock. Pause independent editors and other workspace writers during capture and restore for a consistent point-in-time view.
+
+## Verify
+
+```sh
+cargo test --workspace
+cargo clippy --workspace -- -D warnings
+```

@@ -1,0 +1,585 @@
+//! Project-locked snapshots and selective restore with durable recovery points.
+use std::{
+    collections::BTreeMap,
+    fs::{self, File, FileType},
+    io::{self, Read, Seek, Write},
+    path::{Component, Path, PathBuf},
+};
+
+use blackbox_core::{
+    ChangeKind, Event, FileDiff, PRE_REWIND_SAFETY, SnapshotEntry, SnapshotManifest, SnapshotRecord,
+};
+use ignore::WalkBuilder;
+use tempfile::{NamedTempFile, TempDir};
+
+use crate::{Error, Result, Store, checked_dir, exclusive_lock, local_dir, state_dir};
+
+struct Workspace {
+    root: PathBuf,
+    state: PathBuf,
+    objects: PathBuf,
+    _lock: File,
+}
+
+impl Workspace {
+    async fn open(root: &Path) -> Result<Self> {
+        let root = root.to_owned();
+        let (root, state, objects) = tokio::task::spawn_blocking(move || -> Result<_> {
+            let root = root.canonicalize()?;
+            let state = state_dir(&root)?;
+            let objects = local_dir(state.join("objects"))?;
+            Ok((root, state, objects))
+        })
+        .await??;
+        let lock = exclusive_lock(state.join("workspace.lock")).await?;
+        Ok(Self {
+            root,
+            state,
+            objects,
+            _lock: lock,
+        })
+    }
+
+    fn visible(&self) -> Result<BTreeMap<PathBuf, FileType>> {
+        let mut paths = BTreeMap::new();
+        let walk = WalkBuilder::new(&self.root)
+            .hidden(false)
+            .require_git(false)
+            .parents(false)
+            .git_global(false)
+            .ignore(false)
+            .follow_links(false)
+            .filter_entry(|e| e.depth() == 0 || !reserved(e.file_name()))
+            .build();
+        for entry in walk {
+            let entry = entry?;
+            if let Some(err) = entry.error() {
+                return Err(err.clone().into());
+            }
+            if entry.depth() > 0 {
+                let relative = entry
+                    .path()
+                    .strip_prefix(&self.root)
+                    .expect("walk is rooted here");
+                paths.insert(
+                    relative.to_owned(),
+                    fs::symlink_metadata(entry.path())?.file_type(),
+                );
+            }
+        }
+        Ok(paths)
+    }
+}
+
+/// Capture visible regular files, directories (including empty ones), and symbolic links.
+/// The recorder serializes its snapshot and restore operations with a project lock.
+/// For a point-in-time view, callers must quiesce other workspace writers.
+pub async fn snapshot_workspace(root: impl AsRef<Path>) -> Result<SnapshotManifest> {
+    Store::open(root).await?.snapshot_workspace().await
+}
+
+impl Store {
+    pub async fn snapshot_workspace(&self) -> Result<SnapshotManifest> {
+        let (_lock, manifest) = capture_locked(self.project_root()).await?;
+        self.record_capture(&manifest, "checkpoint").await?;
+        Ok(manifest)
+    }
+
+    /// Commit a labelled capture and its timeline event together under the project lock.
+    pub async fn checkpoint(
+        &self,
+        session_id: i64,
+        branch_id: i64,
+        label: &str,
+    ) -> Result<(SnapshotRecord, Event)> {
+        let (_lock, manifest) = capture_locked(self.project_root()).await?;
+        self.record_checkpoint(&manifest, session_id, branch_id, label)
+            .await
+    }
+
+    pub async fn restore_workspace(
+        &self,
+        target: &SnapshotManifest,
+        only_files: Option<&[PathBuf]>,
+    ) -> Result<SnapshotRecord> {
+        validate(target)?;
+        for path in only_files.into_iter().flatten() {
+            let key = utf8(path)?.replace(std::path::MAIN_SEPARATOR, "/");
+            validate_path(&key)?;
+        }
+        let (ws, safety) = capture_locked(self.project_root()).await?;
+        // This transaction must commit before any workspace edit. Keep the same
+        // filesystem lock alive across the commit, staging, apply, and rollback.
+        let receipt = self.record_capture(&safety, PRE_REWIND_SAFETY).await?;
+        let target = target.clone();
+        let scope = only_files.map(<[_]>::to_vec);
+        tokio::task::spawn_blocking(move || restore_locked(&ws, target, &safety, scope.as_deref()))
+            .await??;
+        Ok(receipt)
+    }
+
+    pub async fn diff_snapshots(
+        &self,
+        from: &SnapshotManifest,
+        to: &SnapshotManifest,
+    ) -> Result<Vec<FileDiff>> {
+        let (root, from, to) = (self.project_root().to_owned(), from.clone(), to.clone());
+        tokio::task::spawn_blocking(move || diff_manifests(&root, &from, &to)).await?
+    }
+}
+
+async fn capture_locked(root: &Path) -> Result<(Workspace, SnapshotManifest)> {
+    let ws = Workspace::open(root).await?;
+    tokio::task::spawn_blocking(move || {
+        let manifest = capture(&ws)?;
+        #[cfg(unix)]
+        File::open(&ws.objects)?.sync_all()?;
+        Ok((ws, manifest))
+    })
+    .await?
+}
+
+fn capture(ws: &Workspace) -> Result<SnapshotManifest> {
+    let mut manifest = SnapshotManifest::default();
+    for (relative, kind) in ws.visible()? {
+        let path = ws.root.join(&relative);
+        let entry = if kind.is_dir() {
+            SnapshotEntry::Directory
+        } else if kind.is_file() {
+            capture_file(&path, &ws.objects)?
+        } else if kind.is_symlink() {
+            SnapshotEntry::Symlink {
+                target: utf8(&fs::read_link(&path)?)?.to_owned(),
+            }
+        } else {
+            return Err(Error::Invalid(format!(
+                "unsupported file type: {}",
+                path.display()
+            )));
+        };
+        let key = utf8(&relative)?.replace(std::path::MAIN_SEPARATOR, "/");
+        manifest.entries.insert(key, entry);
+    }
+    Ok(manifest)
+}
+
+fn utf8(path: &Path) -> Result<&str> {
+    path.to_str()
+        .ok_or_else(|| Error::Invalid(format!("non-UTF-8 path: {path:?}")))
+}
+
+fn capture_file(path: &Path, objects: &Path) -> Result<SnapshotEntry> {
+    let mut input = File::open(path)?;
+    #[cfg(unix)]
+    let mode = {
+        use std::os::unix::fs::PermissionsExt;
+        Some(input.metadata()?.permissions().mode() & 0o777)
+    };
+    #[cfg(not(unix))]
+    let mode = None;
+    let size = input.metadata()?.len();
+    let hash = blake3::Hasher::new()
+        .update_reader(&mut input)?
+        .finalize()
+        .to_hex()
+        .to_string();
+    let object = objects.join(&hash);
+    match fs::symlink_metadata(&object) {
+        Ok(_) => {
+            // A safety snapshot may only reference recoverable, verified bytes.
+            read_blob(objects, &hash, size, io::sink())?;
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            input.rewind()?;
+            let mut temp = NamedTempFile::new_in(objects)?;
+            let mut encoder = zstd::Encoder::new(temp.as_file_mut(), 3)?;
+            let (actual, written) = copy_hashed(input, &mut encoder, size)?;
+            encoder.finish()?;
+            if actual != hash || size != written {
+                return Err(Error::Invalid(format!(
+                    "file changed during capture: {}",
+                    path.display()
+                )));
+            }
+            temp.as_file().sync_all()?;
+            temp.persist_noclobber(object).map_err(|e| e.error)?;
+        }
+        Err(e) => return Err(e.into()),
+    }
+    Ok(SnapshotEntry::File { hash, size, mode })
+}
+
+fn copy_hashed(mut input: impl Read, mut output: impl Write, limit: u64) -> Result<(String, u64)> {
+    let mut buffer = [0; 32 * 1024];
+    let mut hasher = blake3::Hasher::new();
+    let mut total = 0;
+    loop {
+        let count = input.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        total += count as u64;
+        if total > limit {
+            return Err(Error::Invalid("blob exceeds its manifest size".into()));
+        }
+        hasher.update(&buffer[..count]);
+        output.write_all(&buffer[..count])?;
+    }
+    Ok((hasher.finalize().to_hex().to_string(), total))
+}
+
+fn reserved(name: &std::ffi::OsStr) -> bool {
+    name.eq_ignore_ascii_case(".git") || name.eq_ignore_ascii_case(".blackbox")
+}
+
+fn validate_path(key: &str) -> Result<()> {
+    if key.split('/').all(|part| {
+        let mut components = Path::new(part).components();
+        matches!(components.next(), Some(Component::Normal(name)) if name == part)
+            && components.next().is_none()
+            && !reserved(part.as_ref())
+    }) {
+        Ok(())
+    } else {
+        Err(Error::Invalid(format!("invalid relative path: {key:?}")))
+    }
+}
+
+fn validate(manifest: &SnapshotManifest) -> Result<()> {
+    for (key, entry) in &manifest.entries {
+        validate_path(key)?;
+        if let Some((parent, _)) = key.rsplit_once('/')
+            && !matches!(manifest.entries.get(parent), Some(SnapshotEntry::Directory))
+        {
+            return Err(Error::Invalid(format!("missing directory entry: {parent}")));
+        }
+        if let SnapshotEntry::File { hash, mode, .. } = entry
+            && (hash.len() != 64
+                || !hash
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                || mode.is_some_and(|m| m > 0o777))
+        {
+            return Err(Error::Invalid(format!("invalid file entry: {key}")));
+        }
+    }
+    Ok(())
+}
+
+// Callers validate manifest paths and hashes before opening any objects.
+fn read_blob(objects: &Path, hash: &str, size: u64, output: impl Write) -> Result<()> {
+    let object = objects.join(hash);
+    if !fs::symlink_metadata(&object)?.is_file() {
+        return Err(Error::Invalid(format!("expected regular blob: {hash}")));
+    }
+    let decoder = zstd::Decoder::new(File::open(object)?)?;
+    let (actual, bytes) = copy_hashed(decoder, output, size)?;
+    if actual != hash || bytes != size {
+        return Err(Error::Invalid(format!("blob verification failed: {hash}")));
+    }
+    Ok(())
+}
+
+fn stage(ws: &Workspace, manifest: &SnapshotManifest, staged: &Path) -> Result<()> {
+    for (key, entry) in &manifest.entries {
+        let path = staged.join(key);
+        match entry {
+            SnapshotEntry::Directory => fs::create_dir(path)?,
+            SnapshotEntry::Symlink { target } => {
+                #[cfg(unix)]
+                std::os::unix::fs::symlink(target, path)?;
+                #[cfg(not(unix))]
+                return Err(Error::Invalid(format!(
+                    "cannot restore symbolic link to {target} on this platform"
+                )));
+            }
+            SnapshotEntry::File { hash, size, mode } => {
+                let output = File::create_new(&path)?;
+                read_blob(&ws.objects, hash, *size, &output)?;
+                #[cfg(unix)]
+                if let Some(mode) = mode {
+                    use std::os::unix::fs::PermissionsExt;
+                    output.set_permissions(fs::Permissions::from_mode(*mode))?;
+                }
+                #[cfg(not(unix))]
+                let _ = mode;
+            }
+        }
+    }
+    Ok(())
+}
+
+enum Undo {
+    Restore { backup: PathBuf, original: PathBuf },
+    Unlink(PathBuf),
+    Rmdir(PathBuf),
+}
+
+struct Changes {
+    backups: TempDir,
+    undo: Vec<Undo>,
+}
+
+impl Changes {
+    fn take(&mut self, original: PathBuf, key: &Path, safety: &SnapshotManifest) -> Result<()> {
+        let backup = self.backups.path().join(self.undo.len().to_string());
+        fs::rename(&original, &backup)?;
+        self.undo.push(Undo::Restore {
+            backup: backup.clone(),
+            original,
+        });
+        // Verify the actual displaced entry, after the rename. If a writer
+        // changed it since capture, the caller rolls it back instead of
+        // discarding bytes that were never saved in the safety snapshot.
+        verify_displaced(&backup, key, safety)
+    }
+
+    fn rollback(self) -> Result<()> {
+        for action in self.undo.into_iter().rev() {
+            let result = match action {
+                Undo::Restore { backup, original } => fs::rename(backup, original),
+                Undo::Unlink(path) => fs::remove_file(path),
+                Undo::Rmdir(path) => fs::remove_dir(path),
+            };
+            if let Err(err) = result {
+                let backups = self.backups.keep();
+                return Err(Error::Invalid(format!(
+                    "rollback failed ({err}), backups retained in {}",
+                    backups.display()
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn verify_displaced(backup: &Path, key: &Path, safety: &SnapshotManifest) -> Result<()> {
+    let name = utf8(key)?.replace(std::path::MAIN_SEPARATOR, "/");
+    let meta = fs::symlink_metadata(backup)?;
+    let matches = match safety.entries.get(&name) {
+        Some(SnapshotEntry::Directory) if meta.is_dir() => {
+            for child in fs::read_dir(backup)? {
+                let child = child?;
+                verify_displaced(&child.path(), &key.join(child.file_name()), safety)?;
+            }
+            true
+        }
+        Some(SnapshotEntry::File { hash, size, mode }) if meta.is_file() => {
+            #[cfg(unix)]
+            let mode_matches = {
+                use std::os::unix::fs::PermissionsExt;
+                *mode == Some(meta.permissions().mode() & 0o777)
+            };
+            #[cfg(not(unix))]
+            let mode_matches = mode.is_none();
+            mode_matches
+                && meta.len() == *size
+                && blake3::Hasher::new()
+                    .update_reader(File::open(backup)?)?
+                    .finalize()
+                    .to_hex()
+                    .as_str()
+                    == hash
+        }
+        Some(SnapshotEntry::Symlink { target }) if meta.is_symlink() => {
+            fs::read_link(backup)?.as_os_str() == target.as_str()
+        }
+        _ => false,
+    };
+    if !matches {
+        return Err(Error::Invalid(format!(
+            "path is protected or changed after safety capture: {name}"
+        )));
+    }
+    Ok(())
+}
+
+fn apply(
+    ws: &Workspace,
+    manifest: &SnapshotManifest,
+    staged: &Path,
+    safety: &SnapshotManifest,
+    scope: Option<&[PathBuf]>,
+    changes: &mut Changes,
+) -> Result<()> {
+    // Every parent directory sorts before its children. Replace a symlink
+    // parent with a real directory before accessing any path beneath it.
+    for (key, entry) in &manifest.entries {
+        let path = ws.root.join(key);
+        let directory = matches!(entry, SnapshotEntry::Directory);
+        match fs::symlink_metadata(&path) {
+            Ok(meta) => {
+                if !safety.entries.contains_key(key) {
+                    return Err(Error::Invalid(format!(
+                        "uncaptured path blocks rewind: {key}"
+                    )));
+                }
+                if meta.is_dir() && directory {
+                    continue;
+                }
+                if !selected(Path::new(key), scope) {
+                    return Err(Error::Invalid(format!(
+                        "unselected ancestor blocks rewind: {key}"
+                    )));
+                }
+                changes.take(path.clone(), Path::new(key), safety)?;
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e.into()),
+        }
+        if directory {
+            fs::create_dir(&path)?;
+            changes.undo.push(Undo::Rmdir(path));
+        } else {
+            fs::rename(staged.join(key), &path)?;
+            changes.undo.push(Undo::Unlink(path));
+        }
+    }
+
+    // Walk again with the restored .gitignore files in effect. Prune leaves
+    // first so directories containing ignored descendants survive intact.
+    for (relative, kind) in ws.visible()?.into_iter().rev() {
+        let key = utf8(&relative)?.replace(std::path::MAIN_SEPARATOR, "/");
+        if !selected(&relative, scope)
+            || manifest.entries.contains_key(&key)
+            || !safety.entries.contains_key(&key)
+        {
+            continue;
+        }
+        let path = ws.root.join(&relative);
+        if !kind.is_dir() || fs::read_dir(&path)?.next().transpose()?.is_none() {
+            changes.take(path, &relative, safety)?;
+        }
+    }
+    Ok(())
+}
+
+fn selected(relative: &Path, scope: Option<&[PathBuf]>) -> bool {
+    scope.is_none_or(|paths| paths.iter().any(|p| relative.starts_with(p)))
+}
+
+/// Restore a checkpoint after committing a full pre_rewind_safety capture.
+/// Paths are project-relative; selecting a directory includes its descendants.
+/// Returns the durable capture receipt so callers can recover the pre-rewind state.
+pub async fn restore_workspace(
+    root: impl AsRef<Path>,
+    manifest: &SnapshotManifest,
+    only_files: Option<&[PathBuf]>,
+) -> Result<SnapshotRecord> {
+    Store::open(root)
+        .await?
+        .restore_workspace(manifest, only_files)
+        .await
+}
+
+fn restore_locked(
+    ws: &Workspace,
+    mut manifest: SnapshotManifest,
+    safety: &SnapshotManifest,
+    scope: Option<&[PathBuf]>,
+) -> Result<()> {
+    if let Some(paths) = scope {
+        manifest.entries.retain(|key, entry| {
+            let path = Path::new(key);
+            selected(path, scope)
+                || (matches!(entry, SnapshotEntry::Directory)
+                    && paths.iter().any(|p| p.starts_with(path)))
+        });
+    }
+    let staged = TempDir::new_in(&ws.state)?;
+    stage(ws, &manifest, staged.path())?;
+    let mut changes = Changes {
+        backups: TempDir::new_in(&ws.state)?,
+        undo: Vec::new(),
+    };
+    if let Err(error) = apply(ws, &manifest, staged.path(), safety, scope, &mut changes) {
+        changes.rollback()?;
+        return Err(error);
+    }
+    Ok(())
+}
+
+/// Compare immutable manifests and blobs. No live workspace files are read.
+pub fn diff_manifests(
+    root: &Path,
+    before: &SnapshotManifest,
+    after: &SnapshotManifest,
+) -> Result<Vec<FileDiff>> {
+    use std::collections::BTreeSet;
+    validate(before)?;
+    validate(after)?;
+    // Objects are published atomically under their hashes. A historical read
+    // can run alongside a checkpoint or rewind without taking the writer lock.
+    let state = checked_dir(root.join(".blackbox"))?;
+    let objects = state.join("objects");
+    let paths: BTreeSet<_> = before.entries.keys().chain(after.entries.keys()).collect();
+    let mut changes = Vec::new();
+    for path in paths {
+        let old = before.entries.get(path);
+        let new = after.entries.get(path);
+        if old == new {
+            continue;
+        }
+        let change = match (old, new) {
+            (None, _) => ChangeKind::Added,
+            (_, None) => ChangeKind::Deleted,
+            _ => ChangeKind::Modified,
+        };
+        changes.push(FileDiff {
+            path: path.clone(),
+            change,
+            before: old.cloned(),
+            after: new.cloned(),
+            patch: text_patch(&objects, path, old, new)?,
+        });
+    }
+    Ok(changes)
+}
+
+fn text_patch(
+    objects: &Path,
+    path: &str,
+    before: Option<&SnapshotEntry>,
+    after: Option<&SnapshotEntry>,
+) -> Result<Option<String>> {
+    const MAX_TEXT_BYTES: u64 = 1024 * 1024;
+    if let (Some(SnapshotEntry::File { hash: a, .. }), Some(SnapshotEntry::File { hash: b, .. })) =
+        (before, after)
+        && a == b
+    {
+        return Ok(None);
+    }
+
+    let read_text = |entry: Option<&SnapshotEntry>| -> Result<Option<String>> {
+        match entry {
+            None => Ok(Some(String::new())),
+            Some(SnapshotEntry::File { hash, size, .. }) if *size <= MAX_TEXT_BYTES => {
+                let mut bytes = Vec::new();
+                read_blob(&checked_dir(objects.into())?, hash, *size, &mut bytes)?;
+                Ok(if bytes.contains(&0) {
+                    None
+                } else {
+                    String::from_utf8(bytes).ok()
+                })
+            }
+            _ => Ok(None),
+        }
+    };
+    let Some(old) = read_text(before)? else {
+        return Ok(None);
+    };
+    let Some(new) = read_text(after)? else {
+        return Ok(None);
+    };
+    if old == new {
+        return Ok(None);
+    }
+    let old_name = before.map_or_else(|| "/dev/null".into(), |_| format!("a/{path}"));
+    let new_name = after.map_or_else(|| "/dev/null".into(), |_| format!("b/{path}"));
+    let diff = similar::TextDiff::configure()
+        .timeout(std::time::Duration::from_millis(250))
+        .diff_lines(&old, &new);
+    Ok(Some(
+        diff.unified_diff().header(&old_name, &new_name).to_string(),
+    ))
+}

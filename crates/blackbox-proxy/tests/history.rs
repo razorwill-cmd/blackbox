@@ -1,0 +1,356 @@
+use std::{fs, time::Duration};
+
+use axum::{Json, Router, routing::post};
+use blackbox_core::{Branch, ChangeKind, Event, EventKind, Session, SnapshotDiff, WsMessage};
+use blackbox_proxy::{Upstreams, router};
+use blackbox_store::Store;
+use futures_util::StreamExt;
+use reqwest::{Client, StatusCode};
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+use tempfile::TempDir;
+use tokio::{
+    net::{TcpListener, TcpStream},
+    task::JoinSet,
+    time::timeout,
+};
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
+
+struct App {
+    root: TempDir,
+    store: Store,
+    session: Session,
+    branch: Branch,
+    url: String,
+    client: Client,
+    _servers: JoinSet<()>,
+}
+
+async fn listen(router: Router, servers: &mut JoinSet<()>) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    servers.spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+    format!("http://{addr}")
+}
+
+impl App {
+    async fn new() -> Self {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::open(root.path()).await.unwrap();
+        let (session, branch) = store.create_session("recording").await.unwrap();
+        let mut servers = JoinSet::new();
+        let provider = Router::new().route(
+            "/v1/responses",
+            post(|| async { Json(json!({"output_text":"ok"})) }),
+        );
+        let upstream = listen(provider, &mut servers).await;
+        let router = router(
+            store.clone(),
+            &branch,
+            Upstreams {
+                openai: &upstream,
+                anthropic: &upstream,
+                llama: &upstream,
+            },
+        )
+        .unwrap();
+        let url = listen(router, &mut servers).await;
+        let client = Client::builder()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        Self {
+            root,
+            store,
+            session,
+            branch,
+            url,
+            client,
+            _servers: servers,
+        }
+    }
+
+    fn events_path(&self) -> String {
+        format!("/api/sessions/{}/events", self.session.id)
+    }
+
+    async fn get<T: DeserializeOwned>(&self, path: &str) -> T {
+        self.client
+            .get(format!("{}{path}", self.url))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap()
+    }
+
+    async fn checkpoint(&self) -> Event {
+        let response = self
+            .client
+            .post(format!("{}{}", self.url, self.events_path()))
+            .json(&json!({"branch_id": self.branch.id}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        response.json().await.unwrap()
+    }
+
+    fn rewind(&self, session: i64, event: i64) -> reqwest::RequestBuilder {
+        self.client.post(format!(
+            "{}/api/sessions/{session}/rewind/{event}",
+            self.url
+        ))
+    }
+}
+
+#[tokio::test]
+async fn rewind_restores_selected_checkpoint_and_preserves_history() {
+    let app = App::new().await;
+    let root = app.root.path();
+    fs::write(root.join(".gitignore"), "local.cache\n").unwrap();
+    fs::write(root.join("source"), "first version\n").unwrap();
+    fs::write(root.join("image"), [255, 0, 128]).unwrap();
+    let first = app.checkpoint().await;
+    fs::write(root.join("source"), "second version\n").unwrap();
+    fs::remove_file(root.join("image")).unwrap();
+    fs::write(root.join("new"), "newer").unwrap();
+    let second = app.checkpoint().await;
+    fs::write(root.join("source"), "unrecorded").unwrap();
+    fs::write(root.join("local.cache"), "keep").unwrap();
+    let response = app.rewind(app.session.id, first.id).send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let result: Value = response.json().await.unwrap();
+    let safety = app.store.recent_captures(1).await.unwrap().pop().unwrap();
+    assert_eq!(safety.label, "pre_rewind_safety");
+    assert_eq!(
+        result,
+        json!({"safety_snapshot_id": safety.snapshot_id, "event_id":first.id, "snapshot_id":first.snapshot_id, "session_id":app.session.id})
+    );
+    assert_eq!(fs::read(root.join("source")).unwrap(), b"first version\n");
+    assert_eq!(fs::read(root.join("image")).unwrap(), [255, 0, 128]);
+    assert!(!root.join("new").exists());
+    assert_eq!(fs::read(root.join("local.cache")).unwrap(), b"keep");
+    let history: Vec<Event> = app.get(&app.events_path()).await;
+    assert_eq!(history, vec![first, second]);
+    assert_eq!(
+        app.get::<Vec<Session>>("/api/sessions").await,
+        std::slice::from_ref(&app.session)
+    );
+    assert_eq!(
+        app.get::<Vec<Branch>>(&format!("/api/sessions/{}/branches", app.session.id))
+            .await,
+        [app.branch]
+    );
+}
+
+#[tokio::test]
+async fn diff_compares_historical_text_and_binary_files() {
+    let app = App::new().await;
+    let root = app.root.path();
+    fs::write(root.join("file"), "context\nold\n").unwrap();
+    fs::write(root.join("removed"), "gone\n").unwrap();
+    fs::write(root.join("unchanged"), "same").unwrap();
+    let first = app.checkpoint().await.snapshot_id.unwrap();
+    fs::write(root.join("file"), "context\nnew\n").unwrap();
+    fs::write(root.join("binary"), [0, 255]).unwrap();
+    fs::remove_file(root.join("removed")).unwrap();
+    let second = app.checkpoint().await.snapshot_id.unwrap();
+    fs::write(root.join("file"), "outside recorded history").unwrap();
+
+    let diff: SnapshotDiff = app.get(&format!("/api/snapshots/{second}/diff")).await;
+    assert_eq!(diff.snapshot_id, second);
+    assert_eq!(diff.base_id.as_deref(), Some(first.as_str()));
+    assert_eq!(
+        diff.changes
+            .iter()
+            .map(|c| (c.path.as_str(), c.change))
+            .collect::<Vec<_>>(),
+        [
+            ("binary", ChangeKind::Added),
+            ("file", ChangeKind::Modified),
+            ("removed", ChangeKind::Deleted)
+        ]
+    );
+    assert!(diff.changes[0].patch.is_none());
+    assert!(diff.changes[0].after.is_some());
+    assert!(
+        diff.changes[1]
+            .patch
+            .as_ref()
+            .unwrap()
+            .contains("-old\n+new\n")
+    );
+    assert!(diff.changes[2].patch.as_ref().unwrap().contains("-gone\n"));
+    let initial: SnapshotDiff = app.get(&format!("/api/snapshots/{first}/diff")).await;
+    assert!(initial.base_id.is_none());
+    assert!(
+        initial
+            .changes
+            .iter()
+            .all(|c| c.change == ChangeKind::Added)
+    );
+    let same: SnapshotDiff = app
+        .get(&format!("/api/snapshots/{second}/diff?base={second}"))
+        .await;
+    assert!(same.changes.is_empty());
+}
+
+#[tokio::test]
+async fn invalid_rewinds_leave_workspace_untouched() {
+    let app = App::new().await;
+    let file = app.root.path().join("file");
+    fs::write(&file, "checkpoint").unwrap();
+    let event = app.checkpoint().await;
+    fs::write(&file, "current").unwrap();
+    let (other, _) = app.store.create_session("other").await.unwrap();
+    let no_snapshot = app
+        .store
+        .log_event(
+            app.session.id,
+            app.branch.id,
+            EventKind::Request {
+                provider: "test".into(),
+                body: json!({}),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    for (session_id, event_id, status) in [
+        (other.id, event.id, StatusCode::NOT_FOUND),
+        (app.session.id, -1, StatusCode::NOT_FOUND),
+        (app.session.id, no_snapshot.id, StatusCode::CONFLICT),
+    ] {
+        assert_eq!(
+            app.rewind(session_id, event_id)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            status
+        );
+    }
+    assert_eq!(
+        app.rewind(app.session.id, event.id)
+            .header("Origin", "https://elsewhere.example")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(fs::read(&file).unwrap(), b"current");
+    for path in ["/api/snapshots/missing/diff", "/api/sessions/-1/events"] {
+        assert_eq!(
+            app.client
+                .get(format!("{}{path}", app.url))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+    }
+}
+
+type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+async fn next_message(socket: &mut Socket) -> WsMessage {
+    let frame = timeout(Duration::from_secs(4), socket.next())
+        .await
+        .expect("live event timed out")
+        .unwrap()
+        .unwrap();
+    serde_json::from_str(frame.to_text().unwrap()).unwrap()
+}
+
+#[tokio::test]
+async fn connected_clients_receive_committed_provider_and_checkpoint_events() {
+    let app = App::new().await;
+    let ws_url = format!("{}/ws", app.url.replace("http://", "ws://"));
+    let (mut left, _) = connect_async(&ws_url).await.unwrap();
+    let (mut right, _) = connect_async(&ws_url).await.unwrap();
+
+    let resp = app
+        .client
+        .post(format!("{}/api/sessions", app.url))
+        .json(&json!({"name":"new session"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let created: Value = resp.json().await.unwrap();
+    let session: Session = serde_json::from_value(created["session"].clone()).unwrap();
+    let branch: Branch = serde_json::from_value(created["branch"].clone()).unwrap();
+    for socket in [&mut left, &mut right] {
+        assert_eq!(
+            next_message(socket).await,
+            WsMessage::SessionCreated(session.clone())
+        );
+        assert_eq!(
+            next_message(socket).await,
+            WsMessage::BranchCreated(branch.clone())
+        );
+    }
+
+    let checkpoint = app.checkpoint().await;
+    let _: Value = app
+        .client
+        .post(format!("{}/openai/v1/responses", app.url))
+        .json(&json!({"input":"test"}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let mut delivered = Vec::new();
+    for _ in 0..3 {
+        let msg = next_message(&mut left).await;
+        assert_eq!(msg, next_message(&mut right).await);
+        let WsMessage::EventLogged(event) = msg else {
+            panic!("expected an event");
+        };
+        delivered.push(event);
+    }
+    assert_eq!(delivered[0], checkpoint);
+    assert!(matches!(delivered[1].kind, EventKind::Request { .. }));
+    assert!(
+        matches!(delivered[2].kind, EventKind::Response {request_id, ..} if request_id == delivered[1].id)
+    );
+    assert_eq!(delivered, app.get::<Vec<Event>>(&app.events_path()).await);
+}
+
+#[tokio::test]
+async fn websocket_observes_checkpoint_from_an_independent_store() {
+    let app = App::new().await;
+    let (mut socket, _) = connect_async(format!("{}/ws", app.url.replace("http://", "ws://")))
+        .await
+        .unwrap();
+    let mcp_store = Store::open(app.root.path()).await.unwrap();
+    let (session, branch) = mcp_store.create_session("MCP").await.unwrap();
+    let (_, event) = mcp_store
+        .checkpoint(session.id, branch.id, "baseline")
+        .await
+        .unwrap();
+    assert_eq!(
+        next_message(&mut socket).await,
+        WsMessage::SessionCreated(session)
+    );
+    assert_eq!(
+        next_message(&mut socket).await,
+        WsMessage::BranchCreated(branch)
+    );
+    assert_eq!(
+        next_message(&mut socket).await,
+        WsMessage::EventLogged(event)
+    );
+}

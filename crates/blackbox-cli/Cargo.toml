@@ -1,0 +1,26 @@
+[package]
+name = "blackbox-cli"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+tracing-subscriber.workspace = true
+clap.workspace = true
+blackbox-mcp = { path = "../blackbox-mcp" }
+tokio = { workspace = true, features = ["signal", "net"] }
+axum.workspace = true
+blackbox-proxy.workspace = true
+blackbox-store.workspace = true
+tracing.workspace = true
+rust-embed.workspace = true
+
+[[bin]]
+name = "blackbox"
+path = "src/main.rs"
+
+[dev-dependencies]
+serde_json.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["process", "io-util", "time"] }

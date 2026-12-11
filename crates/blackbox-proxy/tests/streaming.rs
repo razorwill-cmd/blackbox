@@ -1,0 +1,492 @@
+use std::{io::Write, sync::Arc, time::Duration};
+
+use axum::{
+    Router,
+    body::{Body, Bytes},
+    extract::Request,
+    http::{HeaderValue, StatusCode, header},
+    response::Response,
+};
+use blackbox_core::{Event, EventKind, TokenUsage};
+use blackbox_proxy::{Upstreams, router};
+use blackbox_store::Store;
+use reqwest::Client;
+use serde_json::json;
+use sqlx::{Connection, SqliteConnection, sqlite::SqliteConnectOptions};
+use tempfile::tempdir;
+use tokio::{
+    net::TcpListener,
+    sync::Notify,
+    task::JoinSet,
+    time::{sleep, timeout},
+};
+
+const LIMIT: Duration = Duration::from_secs(8);
+
+async fn listen(app: Router, servers: &mut JoinSet<()>) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    servers.spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    format!("http://{address}")
+}
+
+async fn events(store: &Store, session: i64) -> Vec<Event> {
+    timeout(LIMIT, async {
+        loop {
+            let events = store.events(session).await.unwrap();
+            if events.len() == 2 {
+                return events;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("recorder did not persist both events")
+}
+
+async fn gated_stream(
+    provider: &'static str,
+    endpoint: &'static str,
+    first: &'static str,
+    last: &'static str,
+    expected: (u64, u64),
+) {
+    let project = tempdir().unwrap();
+    let store = Store::open(project.path()).await.unwrap();
+    let (session, branch) = store.create_session("stream").await.unwrap();
+    let mut servers = JoinSet::new();
+    let gate = Arc::new(Notify::new());
+    let upstream_gate = gate.clone();
+    let upstream = Router::new().fallback(move |request: Request| {
+        let gate = upstream_gate.clone();
+        async move {
+            assert_eq!(request.uri().path_and_query().unwrap().as_str(), endpoint);
+            assert_eq!(request.method(), "POST");
+            assert_eq!(request.headers()["authorization"], "Bearer test");
+            assert_eq!(request.headers()["x-api-key"], "test");
+            assert!(!request.headers().contains_key("x-hop"));
+            let bytes = axum::body::to_bytes(request.into_body(), 1024)
+                .await
+                .unwrap();
+            assert_eq!(&bytes[..], br#"{ "stream": true }"#);
+            let frames = async_stream::stream! {
+                yield Ok::<_, std::io::Error>(Bytes::from_static(first.as_bytes()));
+                gate.notified().await;
+                // Deliberately split an SSE event across several upstream frames.
+                for chunk in last.as_bytes().chunks(7) {
+                    yield Ok(Bytes::copy_from_slice(chunk));
+                }
+            };
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "text/event-stream; charset=utf-8")
+                .header(header::CONNECTION, "x-upstream-hop")
+                .header("x-upstream-hop", "removed")
+                .header("x-request-id", "test-id")
+                .body(Body::from_stream(frames))
+                .unwrap()
+        }
+    });
+    let upstream = listen(upstream, &mut servers).await;
+    let app = router(
+        store.clone(),
+        &branch,
+        Upstreams {
+            openai: &upstream,
+            anthropic: &upstream,
+            llama: &upstream,
+        },
+    )
+    .unwrap();
+    let proxy = listen(app, &mut servers).await;
+
+    // Hold the SQLite writer for the entire HTTP exchange. Even logging the
+    // request cannot complete before the client receives the last byte.
+    let opts =
+        SqliteConnectOptions::new().filename(project.path().join(".blackbox/history.sqlite3"));
+    let mut db = SqliteConnection::connect_with(&opts).await.unwrap();
+    let lock = db.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    let mut response = Client::new()
+        .post(format!("{proxy}/{provider}{endpoint}"))
+        .header("authorization", "Bearer test")
+        .header("x-api-key", "test")
+        .header(header::CONNECTION, "x-hop")
+        .header("x-hop", "remove")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(r#"{ "stream": true }"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["x-request-id"], "test-id");
+    assert!(!response.headers().contains_key("x-upstream-hop"));
+    let mut received = Vec::new();
+    while received.len() < first.len() {
+        received.extend_from_slice(&response.chunk().await.unwrap().expect("premature EOF"));
+    }
+    assert_eq!(received, first.as_bytes());
+    gate.notify_one(); // Only now can the mock provider finish its response.
+    while let Some(chunk) = response.chunk().await.unwrap() {
+        received.extend_from_slice(&chunk);
+    }
+    assert_eq!(received, [first, last].concat().as_bytes());
+    lock.rollback().await.unwrap();
+
+    let history = events(&store, session.id).await;
+    assert_eq!(
+        history[0].kind,
+        EventKind::Request {
+            provider: provider.into(),
+            body: json!({"stream":true})
+        }
+    );
+    assert_eq!(
+        history[1].kind,
+        EventKind::Response {
+            request_id: history[0].id,
+            status: 200,
+            body: json!([first, last].concat()),
+            usage: Some(TokenUsage {
+                input_tokens: expected.0,
+                output_tokens: expected.1,
+                cost_usd_micros: None
+            }),
+        }
+    );
+    for event in history {
+        let http = event.http.unwrap();
+        assert!(http.complete);
+        assert_eq!(http.method, "POST");
+        assert_eq!(http.path_and_query, endpoint);
+        assert_eq!(event.branch_id, branch.id);
+    }
+}
+
+#[tokio::test]
+async fn openai_client_gets_first_event_before_upstream_can_finish() {
+    timeout(LIMIT, gated_stream(
+        "openai", "/v1/chat/completions?tag=a%2Fb&tag=c",
+        "data: {\"choices\":[{\"delta\":{\"content\":\"hé\"}}]}\r\n\r\n",
+        ": keepalive\r\n\r\ndata: {\"usage\":\r\ndata: {\"prompt_tokens\":19,\"completion_tokens\":4}}\r\n\r\ndata: [DONE]\r\n\r\n",
+        (19, 4),
+    )).await.expect("OpenAI response stalled");
+}
+
+#[tokio::test]
+async fn anthropic_client_gets_first_event_before_upstream_can_finish() {
+    timeout(LIMIT, gated_stream(
+        "anthropic", "/v1/messages?beta=true",
+        "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":11,\"cache_creation_input_tokens\":3,\"cache_read_input_tokens\":2,\"output_tokens\":1}}}\n\n",
+        "event: message_delta\ndata: {\"usage\":{\"output_tokens\":4}}\n\nevent: message_delta\ndata: {\"usage\":{\"output_tokens\":12}}\n\nevent: message_stop\ndata: {}\n\n",
+        (16, 12),
+    )).await.expect("Anthropic response stalled");
+}
+
+#[tokio::test]
+async fn compressed_json_status_headers_and_wire_bytes_survive_proxy() {
+    let project = tempdir().unwrap();
+    let store = Store::open(project.path()).await.unwrap();
+    let (session, branch) = store.create_session("json").await.unwrap();
+    let mut servers = JoinSet::new();
+    let json = json!({"error":"test response","usage":{"input_tokens":9,"output_tokens":2}});
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    encoder
+        .write_all(&serde_json::to_vec(&json).unwrap())
+        .unwrap();
+    let compressed = encoder.finish().unwrap();
+    let upstream_bytes = compressed.clone();
+    let upstream = Router::new().fallback(move || {
+        let bytes = upstream_bytes.clone();
+        async move {
+            let mut response = Response::builder()
+                .status(429)
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::CONTENT_ENCODING, "gzip")
+                .header("retry-after", "1")
+                .body(Body::from(bytes))
+                .unwrap();
+            response
+                .headers_mut()
+                .append("x-tag", HeaderValue::from_static("first"));
+            response
+                .headers_mut()
+                .append("x-tag", HeaderValue::from_static("second"));
+            response
+        }
+    });
+    let upstream = listen(upstream, &mut servers).await;
+    let app = router(
+        store.clone(),
+        &branch,
+        Upstreams {
+            openai: &upstream,
+            anthropic: &upstream,
+            llama: &upstream,
+        },
+    )
+    .unwrap();
+    let proxy = listen(app, &mut servers).await;
+    let response = Client::new()
+        .get(format!("{proxy}/openai/v1/responses"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(response.headers()["retry-after"], "1");
+    assert_eq!(response.headers().get_all("x-tag").iter().count(), 2);
+    assert_eq!(response.headers()[header::CONTENT_ENCODING], "gzip");
+    assert_eq!(response.bytes().await.unwrap(), compressed);
+    let history = events(&store, session.id).await;
+    assert!(history[0].http.as_ref().unwrap().complete);
+    assert!(history[1].http.as_ref().unwrap().complete);
+    assert_eq!(
+        history[1].kind,
+        EventKind::Response {
+            request_id: history[0].id,
+            status: 429,
+            body: json,
+            usage: Some(TokenUsage {
+                input_tokens: 9,
+                output_tokens: 2,
+                cost_usd_micros: None
+            }),
+        }
+    );
+}
+
+#[tokio::test]
+async fn disconnect_records_partial_stream() {
+    let project = tempdir().unwrap();
+    let store = Store::open(project.path()).await.unwrap();
+    let (session, branch) = store.create_session("cancel").await.unwrap();
+    let mut servers = JoinSet::new();
+    let upstream = Router::new().fallback(|| async {
+        let body = async_stream::stream! {
+            yield Ok::<_, std::io::Error>(Bytes::from_static(b": started\n\n"));
+            std::future::pending::<()>().await;
+        };
+        Response::builder()
+            .header(header::CONTENT_TYPE, "text/event-stream")
+            .body(Body::from_stream(body))
+            .unwrap()
+    });
+    let upstream = listen(upstream, &mut servers).await;
+    let app = router(
+        store.clone(),
+        &branch,
+        Upstreams {
+            openai: &upstream,
+            anthropic: &upstream,
+            llama: &upstream,
+        },
+    )
+    .unwrap();
+    let proxy = listen(app, &mut servers).await;
+    let mut response = Client::new()
+        .get(format!("{proxy}/openai/v1/responses"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.chunk().await.unwrap().unwrap(), ": started\n\n");
+    drop(response);
+    let history = events(&store, session.id).await;
+    assert!(!history[1].http.as_ref().unwrap().complete);
+    assert_eq!(
+        history[1].kind,
+        EventKind::Response {
+            request_id: history[0].id,
+            status: 200,
+            body: json!(": started\n\n"),
+            usage: None,
+        }
+    );
+}
+
+#[tokio::test]
+async fn failed_upstream_connection_preserves_incoming_request() {
+    let project = tempdir().unwrap();
+    let store = Store::open(project.path()).await.unwrap();
+    let (session, branch) = store.create_session("offline").await.unwrap();
+    let mut servers = JoinSet::new();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream = format!("http://{}", listener.local_addr().unwrap());
+    // Accept one connection and close immediately without reading the upload.
+    servers.spawn(async move {
+        drop(listener.accept().await.unwrap());
+    });
+    let app = router(
+        store.clone(),
+        &branch,
+        Upstreams {
+            openai: &upstream,
+            anthropic: &upstream,
+            llama: &upstream,
+        },
+    )
+    .unwrap();
+    let proxy = listen(app, &mut servers).await;
+    let body = json!({"prompt":"request survives a transport failure"});
+    let response = Client::new()
+        .post(format!("{proxy}/openai/v1/responses"))
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    let message = response.text().await.unwrap();
+    let history = events(&store, session.id).await;
+    assert!(history[0].http.as_ref().unwrap().complete);
+    assert_eq!(
+        history[0].kind,
+        EventKind::Request {
+            provider: "openai".into(),
+            body
+        }
+    );
+    assert_eq!(
+        history[1].kind,
+        EventKind::Response {
+            request_id: history[0].id,
+            status: 502,
+            body: json!(message),
+            usage: None
+        }
+    );
+}
+
+#[tokio::test]
+async fn llama_client_gets_first_event_before_upstream_can_finish() {
+    timeout(
+        LIMIT,
+        gated_stream(
+            "llama",
+            "/completion",
+            "data: {\"content\":\"start\"}\n\n",
+            "data: {\"stop\":true,\"tokens_evaluated\":18,\"tokens_predicted\":5}\n\n",
+            (18, 5),
+        ),
+    )
+    .await
+    .expect("llama.cpp response stalled");
+}
+
+#[tokio::test]
+async fn checkpoint_precedes_tool_dispatch_and_can_rewind_the_tool_edit() {
+    let root = tempdir().unwrap();
+    let file = root.path().join("source");
+    let store = Store::open(root.path()).await.unwrap();
+    let (session, branch) = store.create_session("tool turn").await.unwrap();
+    let mut servers = JoinSet::new();
+
+    let reader = Store::open(root.path()).await.unwrap();
+    let upstream = listen(Router::new().fallback(move || {
+        let reader = reader.clone();
+        async move {
+            // Observe the committed checkpoint at provider entry, before generating any bytes.
+            let record = reader.recent_captures(1).await.unwrap().pop().unwrap();
+            assert_eq!(record.label, "pre_tool_call");
+            Response::builder().header("content-type", "text/event-stream")
+                .body(Body::from("data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"function\":{\"name\":\"edit\"}}]}}]}\n\n")).unwrap()
+        }
+    }), &mut servers).await;
+    let app = router(
+        store.clone(),
+        &branch,
+        Upstreams {
+            openai: &upstream,
+            anthropic: &upstream,
+            llama: &upstream,
+        },
+    )
+    .unwrap();
+    let addr = listen(app, &mut servers).await;
+    for (provider, path, tool) in [
+        (
+            "openai",
+            "v1/chat/completions",
+            json!({"type":"function","function":{"name":"edit"}}),
+        ),
+        (
+            "anthropic",
+            "v1/messages",
+            json!({"name":"edit","input_schema":{"type":"object"}}),
+        ),
+        (
+            "llama",
+            "v1/chat/completions",
+            json!({"type":"function","function":{"name":"edit"}}),
+        ),
+    ] {
+        std::fs::write(&file, provider).unwrap();
+        let mut response = Client::new()
+            .post(format!("{addr}/{provider}/{path}"))
+            .json(&json!({"tools":[tool], "stream":true}))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        assert!(response.chunk().await.unwrap().is_some());
+        std::fs::write(&file, "agent edit").unwrap();
+        response.bytes().await.unwrap();
+        let request = timeout(LIMIT, async {
+            loop {
+                if let Some(event) = store.events(session.id).await.unwrap().into_iter().find(
+                    |e| matches!(&e.kind, EventKind::Request {provider: p, ..} if p == provider),
+                ) {
+                    break event;
+                }
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(request.snapshot_id.is_some());
+        store.rewind(session.id, request.id).await.unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), provider);
+    }
+}
+
+#[tokio::test]
+async fn failed_pre_tool_checkpoint_stops_upstream_dispatch() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let root = tempdir().unwrap();
+    let store = Store::open(root.path()).await.unwrap();
+    let (_, branch) = store.create_session("tool turn").await.unwrap();
+    // A file at the object directory path prevents checkpoint creation.
+    std::fs::write(root.path().join(".blackbox/objects"), "blocked").unwrap();
+    let seen = Arc::new(AtomicUsize::new(0));
+    let count = seen.clone();
+    let mut servers = JoinSet::new();
+    let upstream = listen(
+        Router::new().fallback(move || {
+            let count = count.clone();
+            async move {
+                count.fetch_add(1, Ordering::Relaxed);
+                "ok"
+            }
+        }),
+        &mut servers,
+    )
+    .await;
+    let app = router(
+        store,
+        &branch,
+        Upstreams {
+            openai: &upstream,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let addr = listen(app, &mut servers).await;
+    let response = Client::new()
+        .post(format!("{addr}/openai/v1/responses"))
+        .json(&json!({"tools":[{"type":"function","name":"edit"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(seen.load(Ordering::Relaxed), 0);
+}

@@ -7,7 +7,6 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
-use serde::{Deserialize, Serialize};
 
 pub const CONFIG_FILE: &str = "config.toml";
 
@@ -21,26 +20,13 @@ pub const MAX_MEMORY_BUDGET_MIB: u64 = 1 << 20;
 
 /// What the file may set. Unknown keys are an error, so a typo is not
 /// silently ignored.
-#[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct File {
-    pub port: Option<u16>,
-    pub memory_budget_mib: Option<u64>,
-    pub redact: Option<bool>,
-    #[serde(default)]
-    pub upstreams: Upstreams,
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Upstreams {
-    pub openai: Option<String>,
-    pub anthropic: Option<String>,
-    pub llama: Option<String>,
-}
+pub use blackbox_core::ConfigFile as File;
+/// The settings `blackbox start` runs with.
+pub use blackbox_core::RecorderSettings as Settings;
+use blackbox_core::UpstreamUrls;
 
 /// Overrides from the command line.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Flags {
     pub port: Option<u16>,
     pub memory_budget_mib: Option<u64>,
@@ -50,20 +36,22 @@ pub struct Flags {
     pub llama: Option<String>,
 }
 
-/// The settings `blackbox start` runs with.
-#[derive(Debug, PartialEq, Eq, Serialize)]
-pub struct Settings {
-    pub port: u16,
-    pub memory_budget_mib: u64,
-    pub redact: bool,
-    pub upstreams: ResolvedUpstreams,
-}
-
-#[derive(Debug, PartialEq, Eq, Serialize)]
-pub struct ResolvedUpstreams {
-    pub openai: String,
-    pub anthropic: String,
-    pub llama: String,
+impl Flags {
+    /// The settings these flags set, named as in the file.
+    pub fn names(&self) -> Vec<String> {
+        [
+            ("port", self.port.is_some()),
+            ("memory_budget_mib", self.memory_budget_mib.is_some()),
+            ("redact", self.redact.is_some()),
+            ("upstreams.openai", self.openai.is_some()),
+            ("upstreams.anthropic", self.anthropic.is_some()),
+            ("upstreams.llama", self.llama.is_some()),
+        ]
+        .into_iter()
+        .filter(|(_, set)| *set)
+        .map(|(name, _)| name.to_owned())
+        .collect()
+    }
 }
 
 pub fn path(project: &Path) -> PathBuf {
@@ -103,12 +91,52 @@ pub fn resolve(file: File, flags: Flags) -> Result<Settings> {
         port: flags.port.or(file.port).unwrap_or(DEFAULT_PORT),
         memory_budget_mib,
         redact: flags.redact.or(file.redact).unwrap_or(true),
-        upstreams: ResolvedUpstreams {
+        upstreams: UpstreamUrls {
             openai: pick(flags.openai, file.upstreams.openai, DEFAULT_OPENAI),
             anthropic: pick(flags.anthropic, file.upstreams.anthropic, DEFAULT_ANTHROPIC),
             llama: pick(flags.llama, file.upstreams.llama, DEFAULT_LLAMA),
         },
     })
+}
+
+/// Check a file the dashboard wants to save with the same rules as
+/// `blackbox start`, plus: a fixed port, and upstreams that are http or
+/// https URLs. Returns what is wrong, in words.
+pub fn check(file: &File) -> std::result::Result<(), String> {
+    if file.port == Some(0) {
+        return Err("port must be from 1 to 65535".into());
+    }
+    let upstreams = [
+        ("openai", &file.upstreams.openai),
+        ("anthropic", &file.upstreams.anthropic),
+        ("llama", &file.upstreams.llama),
+    ];
+    for (name, url) in upstreams {
+        if let Some(url) = url
+            && !blackbox_proxy::valid_upstream(url)
+        {
+            return Err(format!(
+                "upstreams.{name} must be an http or https URL with no query or fragment"
+            ));
+        }
+    }
+    resolve(file.clone(), Flags::default())
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+/// Replace the project's config file. The write is atomic: a crash leaves
+/// either the old file or the new one.
+pub fn save(project: &Path, file: &File) -> Result<()> {
+    let path = path(project);
+    let dir = path.parent().expect("the file is inside .blackbox");
+    let text = format!(
+        "# Blackbox settings for `blackbox start`. Flags override them.\n# Written by Blackbox Studio.\n{}",
+        toml::to_string(file)?
+    );
+    let temp = dir.join(format!("{CONFIG_FILE}.{}.tmp", std::process::id()));
+    std::fs::write(&temp, text).with_context(|| format!("could not write {}", temp.display()))?;
+    std::fs::rename(&temp, &path).with_context(|| format!("could not replace {}", path.display()))
 }
 
 /// The settings as a complete config file, for `blackbox config`.

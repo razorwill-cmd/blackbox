@@ -110,3 +110,103 @@ async fn start_uses_the_config_file_and_flags_override_it() {
     );
     child.kill().await.unwrap();
 }
+
+/// One raw HTTP/1.1 request; returns the whole response.
+async fn send(port: u16, method: &str, path: &str, headers: &str, body: &str) -> String {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let request = format!(
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{headers}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).await.unwrap();
+    response
+}
+
+#[tokio::test]
+async fn the_dashboard_reads_and_saves_checked_settings_for_the_next_start() {
+    let project = tempdir().unwrap();
+    let root = project.path();
+    let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = free.local_addr().unwrap().port();
+    drop(free);
+    write_config(root, &format!("port = {port}\nmemory_budget_mib = 256\n"));
+    let mut child = blackbox(root)
+        .args(["start", "--memory-budget", "384"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let link = timeout(Duration::from_secs(20), lines.next_line())
+        .await
+        .expect("start printed no dashboard link")
+        .unwrap()
+        .unwrap();
+    let token = link.rsplit('=').next().unwrap().to_owned();
+    let auth = format!("Authorization: Bearer {token}\r\n");
+    let body = |response: &str| -> serde_json::Value {
+        serde_json::from_str(response.split("\r\n\r\n").nth(1).unwrap()).unwrap()
+    };
+
+    let response = send(port, "GET", "/api/config", &auth, "").await;
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    let config = body(&response);
+    assert_eq!(config["path"], ".blackbox/config.toml");
+    assert_eq!(config["file"]["memory_budget_mib"], 256);
+    assert_eq!(config["running"]["memory_budget_mib"], 384);
+    assert_eq!(config["flags"], serde_json::json!(["memory_budget_mib"]));
+    assert_eq!(config["defaults"]["port"], 8787);
+
+    let saved = format!(r#"{{"port":{port},"memory_budget_mib":200,"redact":false}}"#);
+    let response = send(port, "PUT", "/api/config", &auth, &saved).await;
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    let config = body(&response);
+    // Saved for the next start: masking off, but the flag still wins the budget.
+    assert_eq!(config["running"]["redact"], true);
+    assert_eq!(config["next"]["redact"], false);
+    assert_eq!(config["next"]["memory_budget_mib"], 384);
+    let text = fs::read_to_string(root.join(".blackbox/config.toml")).unwrap();
+    assert!(
+        text.contains("memory_budget_mib = 200") && text.contains("redact = false"),
+        "{text}"
+    );
+
+    // Anything start would refuse is refused, and the file is left alone.
+    for bad in [
+        r#"{"memory_budget_mib":64}"#,
+        r#"{"port":0}"#,
+        r#"{"upstreams":{"openai":"ftp://example.com"}}"#,
+        r#"{"upstreams":{"llama":"http://127.0.0.1:8080/?x=1"}}"#,
+    ] {
+        let response = send(port, "PUT", "/api/config", &auth, bad).await;
+        assert!(response.starts_with("HTTP/1.1 400"), "{bad}: {response}");
+    }
+    let response = send(port, "PUT", "/api/config", &auth, r#"{"prot":1}"#).await;
+    assert!(response.starts_with("HTTP/1.1 422"), "{response}");
+    assert_eq!(
+        fs::read_to_string(root.join(".blackbox/config.toml")).unwrap(),
+        text
+    );
+
+    let response = send(port, "PUT", "/api/config", "", &saved).await;
+    assert!(response.starts_with("HTTP/1.1 401"), "{response}");
+    let foreign = format!("{auth}Origin: http://evil.example\r\n");
+    let response = send(port, "PUT", "/api/config", &foreign, &saved).await;
+    assert!(response.starts_with("HTTP/1.1 403"), "{response}");
+
+    // The recorder names its project and executable, for setup commands.
+    let response = send(port, "GET", "/api/recorder", &auth, "").await;
+    let status = body(&response);
+    assert_eq!(
+        fs::canonicalize(status["executable"].as_str().unwrap()).unwrap(),
+        fs::canonicalize(env!("CARGO_BIN_EXE_blackbox")).unwrap()
+    );
+    let project_path = status["project"].as_str().unwrap().to_owned();
+    assert_eq!(
+        fs::canonicalize(project_path).unwrap(),
+        fs::canonicalize(root).unwrap()
+    );
+    child.kill().await.unwrap();
+}

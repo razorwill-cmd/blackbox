@@ -231,7 +231,7 @@ fn metadata(recorder: Recorder, e: &Arc<Event>) -> impl IntoView {
             <dt>"Event"</dt><dd class="mono">{format!("#{} ({kind})", e.id)}</dd>
             <dt>"Session"</dt><dd class="mono">{format!("#{}", e.session_id)}</dd>
             <dt>"Branch"</dt><dd>{format!("{} (#{})", branch_name(recorder, e.branch_id), e.branch_id)}</dd>
-            <dt>"Recorded"</dt><dd class="mono">{format!("{} UTC · {} ms", date_time(e.created_at_ms), e.created_at_ms)}</dd>
+            <dt>"Recorded"</dt><dd class="mono">{format!("{} {} · {} ms", date_time(e.created_at_ms), crate::format::zone(), e.created_at_ms)}</dd>
             {match &e.kind {
                 EventKind::Response { request_id, status, .. } => Some(view!{
                     <dt>"Request"</dt><dd class="mono">{format!("#{request_id}")}</dd>

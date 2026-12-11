@@ -57,7 +57,7 @@ pub fn StackedBars(
                 .collect();
             match (bins.first(), bins.last()) {
                 (Some(a), Some(b)) => format!(
-                    "{} {unit} between {} and {} UTC: {}",
+                    "{} {unit} between {} and {} {zone}: {}",
                     count(
                         bins.iter()
                             .map(|b| series.iter().map(|s| (s.value)(b)).sum::<u64>())
@@ -65,7 +65,8 @@ pub fn StackedBars(
                     ),
                     when(bins, a.start_ms),
                     when(bins, b.end_ms),
-                    totals.join(", ")
+                    totals.join(", "),
+                    zone = crate::format::zone(),
                 ),
                 _ => format!("No {unit}"),
             }
@@ -89,7 +90,7 @@ pub fn StackedBars(
                         let h = v as f64 / max as f64 * (HEIGHT - 4.0);
                         y -= h;
                         (v > 0).then(|| view!{<rect class=s.class x=x y=y width=(slot - gap).max(1.0) height=h>
-                            <title>{format!("{} {} · {}–{} UTC", count(v), s.label.to_lowercase(), when(&bins, bin.start_ms), when(&bins, bin.end_ms))}</title></rect>})
+                            <title>{format!("{} {} · {}–{} {}", count(v), s.label.to_lowercase(), when(&bins, bin.start_ms), when(&bins, bin.end_ms), crate::format::zone())}</title></rect>})
                     }).collect_view();
                     view!{<g>{parts}</g>}
                 }).collect_view();
@@ -104,7 +105,7 @@ pub fn StackedBars(
                             {bars}
                         </svg>
                     </div>
-                    <div class="chart-range"><time>{first}</time><time>{last}" UTC"</time></div>
+                    <div class="chart-range"><time>{first}</time><time>{format!("{last} {}", crate::format::zone())}</time></div>
                 }.into_any()
             }}
             <figcaption class="chart-legend">
@@ -142,7 +143,7 @@ pub fn CostLine(bins: Signal<Vec<Bin>>, expected: Signal<u64>) -> impl IntoView 
                 let total = if partial { format!("≥ {}", dollars(running)) } else { dollars(running) };
                 let first = bins.first().map(|b| when(&bins, b.start_ms)).unwrap_or_default();
                 let last = bins.last().map(|b| when(&bins, b.end_ms)).unwrap_or_default();
-                let described = format!("Estimated cost reached {total} between {first} and {last} UTC");
+                let described = format!("Estimated cost reached {total} between {first} and {last} {}", crate::format::zone());
                 view!{
                     <div class="chart-plot">
                         <span class="chart-max">{total}</span>
@@ -152,7 +153,7 @@ pub fn CostLine(bins: Signal<Vec<Bin>>, expected: Signal<u64>) -> impl IntoView 
                             <polyline class="series-line" points=line fill="none" vector-effect="non-scaling-stroke"/>
                         </svg>
                     </div>
-                    <div class="chart-range"><time>{first}</time><time>{last}" UTC"</time></div>
+                    <div class="chart-range"><time>{first}</time><time>{format!("{last} {}", crate::format::zone())}</time></div>
                     <figcaption class="chart-legend">
                         <span><i class="series-1" aria-hidden="true"></i>"Cumulative estimate"</span>
                         {partial.then(|| view!{<span class="chart-note">"Lower bound: some responses were not priced"</span>})}

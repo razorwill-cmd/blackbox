@@ -222,6 +222,7 @@ pub fn Overview(recorder: Recorder) -> impl IntoView {
             <button class="button" aria-expanded=move || customizing.get().to_string() aria-controls="customize"
                 on:click=move |_| customizing.update(|c| *c = !*c)>"Customize"</button>
         </PageHeader>
+        <Show when=move || !prefs.welcomed.get()><Welcome/></Show>
         {move || recorder.sessions_error.get().or_else(|| recorder.history_error.get())
             .filter(|_| !recorder.signed_out.get())
             .map(|msg| view!{
@@ -325,11 +326,34 @@ fn Recent(recorder: Recorder) -> impl IntoView {
                             <span class="kind" data-kind=kind>{kind}</span>
                             <code class="activity-id">{format!("#{id}")}</code>
                             <span class="activity-summary">{summary(&e)}</span>
-                            <time>{format!("{} UTC", time(e.created_at_ms))}</time>
+                            <time>{format!("{} {}", time(e.created_at_ms), crate::format::zone())}</time>
                         </button></li>}
                     }/>
                 </ol>}.into_any()
             }}
+        </section>
+    }
+}
+
+/// Shown until dismissed: what Studio is for and where to start.
+#[component]
+fn Welcome() -> impl IntoView {
+    let prefs = expect_context::<Preferences>();
+    let link =
+        |page: crate::route::Page, text: &'static str| view! {<a href=page.hash()>{text}</a>};
+    view! {
+        <section class="panel welcome" aria-labelledby="welcome-title">
+            <div class="panel-head"><div class="heading"><h2 id="welcome-title">"Welcome to Blackbox Studio"</h2></div>
+                <button class="button" on:click=move |_| prefs.welcomed.set(true)>"Got it"</button></div>
+            <div class="pad">
+                <p class="note">"Blackbox records what your coding agent sends and receives, and checkpoints the project so you can see what changed and restore an earlier state. Everything stays on this computer."</p>
+                <ol>
+                    <li>{link(crate::route::Page::Integrations, "Connect an agent")}" — copy the setup for Claude Code, an OpenAI-compatible client or llama.cpp."</li>
+                    <li>{link(crate::route::Page::Timeline, "Watch the timeline")}" — requests, responses and checkpoints appear as they happen."</li>
+                    <li>{link(crate::route::Page::Checkpoints, "Review checkpoints")}" — compare snapshots and preview a restore before confirming it."</li>
+                </ol>
+                <p class="note">"Press "<kbd>"Ctrl K"</kbd>" (or "<kbd>"⌘ K"</kbd>") to search pages, sessions and events, and "<kbd>"?"</kbd>" for keyboard shortcuts."</p>
+            </div>
         </section>
     }
 }

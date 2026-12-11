@@ -4,6 +4,8 @@ mod analytics;
 mod app;
 #[cfg(target_arch = "wasm32")]
 mod charts;
+#[cfg(target_arch = "wasm32")]
+mod command;
 #[cfg(any(target_arch = "wasm32", test))]
 mod comparison;
 #[cfg(target_arch = "wasm32")]
@@ -21,6 +23,8 @@ mod jsonview;
 #[cfg(target_arch = "wasm32")]
 mod pages;
 #[cfg(any(target_arch = "wasm32", test))]
+mod palette;
+#[cfg(any(target_arch = "wasm32", test))]
 mod patch;
 #[cfg(any(target_arch = "wasm32", test))]
 mod prefs;
@@ -30,6 +34,8 @@ mod recorder;
 mod recovery;
 #[cfg(any(target_arch = "wasm32", test))]
 mod route;
+#[cfg(any(target_arch = "wasm32", test))]
+mod setup;
 #[cfg(target_arch = "wasm32")]
 mod shell;
 #[cfg(target_arch = "wasm32")]

@@ -79,7 +79,7 @@ fn Figures(stats: StorageStats) -> impl IntoView {
             "Oldest capture",
             s.oldest_capture_ms
                 .map_or_else(|| "—".to_owned(), date_time),
-            "UTC".to_owned(),
+            crate::format::zone().to_owned(),
             "When the earliest capture still stored was taken.",
         ),
     ];

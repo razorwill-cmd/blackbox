@@ -35,6 +35,12 @@ pub fn Icon(name: &'static str) -> impl IntoView {
         "diff" => "M6 3h9l4 4v14H6Z M14 3v5h5 M8 12h5 M10.5 9.5v5 M9 17h6",
         "rewind" => "M4 7v5h5 M4 12a8 8 0 1 1 2 5",
         "shield" => "M12 3 4 6v6c0 5 3.5 8 8 9 4.5-1 8-4 8-9V6Z M9 12l2 2 4-4",
+        "plug" => "M9 3v5 M15 3v5 M6 8h12v4a6 6 0 0 1-12 0Z M12 18v3",
+        "gear" => {
+            "M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6Z M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1Z"
+        }
+        "keyboard" => "M3 6h18v12H3Z M7 10h.01 M11 10h.01 M15 10h.01 M7 14h10",
+        "check" => "M5 12l5 5 9-10",
         "disk" => {
             "M4 6c0-1.7 3.6-3 8-3s8 1.3 8 3-3.6 3-8 3-8-1.3-8-3Z M4 6v12c0 1.7 3.6 3 8 3s8-1.3 8-3V6 M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3"
         }
@@ -96,48 +102,108 @@ pub fn App() -> impl IntoView {
     view! {<Shell recorder/>}
 }
 
+/// The branch a new checkpoint goes on: the selected one, else main.
+fn checkpoint_branch(recorder: Recorder) -> Option<i64> {
+    recorder.branch.get().or_else(|| {
+        recorder.branches.with(|b| {
+            b.values()
+                .find(|b| b.name == "main")
+                .or_else(|| b.values().next())
+                .map(|b| b.id)
+        })
+    })
+}
+
+/// Take a checkpoint of the project on the open session's branch and add it
+/// to the timeline. Never restores or deletes anything.
+pub async fn take_checkpoint(recorder: Recorder) -> Result<Event, String> {
+    let (Some(session), Some(branch)) = (
+        recorder.session.get_untracked(),
+        leptos::prelude::untrack(|| checkpoint_branch(recorder)),
+    ) else {
+        return Err("No session is open.".into());
+    };
+    let result: Result<Event, ApiError> = async {
+        let req = Request::post(&format!("/api/sessions/{session}/events"))
+            .json(&serde_json::json!({"branch_id":branch}))?;
+        decode(req.send().await?).await
+    }
+    .await;
+    let event = result.map_err(|e| e.to_string())?;
+    if recorder.session.get_untracked() == Some(session) {
+        recorder.insert(event.clone());
+    }
+    Ok(event)
+}
+
 #[component]
 pub fn Capture(recorder: Recorder) -> impl IntoView {
     let busy = RwSignal::new(false);
-    let error = RwSignal::new(None::<String>);
-    let target = move || {
-        recorder.branch.get().or_else(|| {
-            recorder.branches.with(|b| {
-                b.values()
-                    .find(|b| b.name == "main")
-                    .or_else(|| b.values().next())
-                    .map(|b| b.id)
-            })
-        })
-    };
+    let toasts = expect_context::<Toasts>();
     let capture = move |_| {
-        let (Some(session), Some(branch)) = (recorder.session.get_untracked(), target()) else {
-            return;
-        };
         if busy.get_untracked() {
             return;
         }
         busy.set(true);
-        error.set(None);
         spawn_local(async move {
-            let result: Result<Event, ApiError> = async {
-                let req = Request::post(&format!("/api/sessions/{session}/events"))
-                    .json(&serde_json::json!({"branch_id":branch}))?;
-                decode(req.send().await?).await
-            }
-            .await;
-            match result {
-                Ok(e) if recorder.session.get_untracked() == Some(session) => {
-                    recorder.insert(e);
-                }
-                Err(e) => error.set(Some(e.to_string())),
-                _ => (),
+            match take_checkpoint(recorder).await {
+                Ok(e) => toasts.show(format!("Checkpoint #{} taken", e.id), false),
+                Err(e) => toasts.show(format!("Checkpoint failed. {e}"), true),
             }
             busy.set(false);
         });
     };
-    view! {<div class="capture-control"><button class="action" disabled=move || busy.get() || target().is_none() on:click=capture><Icon name="plus"/>{move || if busy.get() {"Capturing…"}else{"Checkpoint"}}</button>
-    {move || error.get().map(|msg|view!{<small role="alert">{msg}</small>})}</div>}
+    view! {<div class="capture-control"><button class="action" disabled=move || busy.get() || checkpoint_branch(recorder).is_none()
+    on:click=capture title="Take a checkpoint of the project now"><Icon name="plus"/>{move || if busy.get() {"Capturing…"}else{"Checkpoint"}}</button></div>}
+}
+
+/// Short confirmations and errors, announced to screen readers.
+#[derive(Clone, Copy)]
+pub struct Toasts {
+    list: RwSignal<Vec<(u64, String, bool)>>,
+    next: StoredValue<u64>,
+}
+
+impl Toasts {
+    pub fn new() -> Self {
+        Self {
+            list: RwSignal::new(Vec::new()),
+            next: StoredValue::new(0),
+        }
+    }
+
+    /// Show `message` for a few seconds. Errors stay twice as long.
+    pub fn show(self, message: String, error: bool) {
+        let id = self.next.get_value();
+        self.next.set_value(id + 1);
+        self.list.update(|l| {
+            l.push((id, message, error));
+            // Only the newest few stay on screen.
+            if l.len() > 4 {
+                l.remove(0);
+            }
+        });
+        spawn_local(async move {
+            gloo_timers::future::TimeoutFuture::new(if error { 8000 } else { 4000 }).await;
+            self.list.update(|l| l.retain(|(i, _, _)| *i != id));
+        });
+    }
+}
+
+#[component]
+pub fn ToastRegion() -> impl IntoView {
+    let toasts = expect_context::<Toasts>();
+    view! {
+        <div class="toasts" role="status" aria-live="polite">
+            <For each=move || toasts.list.get() key=|(id, _, _)| *id let:t>
+                <div class="toast" class:error=t.2>
+                    <Icon name=if t.2 { "info" } else { "check" }/><span>{t.1.clone()}</span>
+                    <button class="icon-button" aria-label="Dismiss" on:click=move |_| toasts.list.update(|l| l.retain(|(i, _, _)| *i != t.0))>
+                        <Icon name="close"/></button>
+                </div>
+            </For>
+        </div>
+    }
 }
 
 /// Copy text to the clipboard. The text is what is stored, never a

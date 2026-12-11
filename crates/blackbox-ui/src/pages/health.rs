@@ -157,7 +157,7 @@ pub fn RecorderHealth(recorder: Recorder) -> impl IntoView {
                         <small class="metric-detail">{format!("Branch #{}", s.branch_id)}</small></article>
                     <article class="metric"><div class="metric-label">"Uptime"</div>
                         <strong class="metric-value">{move || duration(now.get() - s.started_at_ms)}</strong>
-                        <small class="metric-detail">{format!("since {} UTC", date_time(s.started_at_ms))}</small></article>
+                        <small class="metric-detail">{format!("since {} {}", date_time(s.started_at_ms), crate::format::zone())}</small></article>
                     <article class="metric" title="Credential formats such as API keys are masked before bodies are stored."><div class="metric-label">"Secret masking"</div>
                         <strong class="metric-value">{if s.redact { "On" } else { "Off" }}</strong>
                         <small class="metric-detail">{if s.redact { "Known credentials stored as [REDACTED]" } else { "Bodies stored exactly as sent" }}</small></article>

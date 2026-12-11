@@ -30,13 +30,13 @@ impl Column {
     const ALL: [(Column, &'static str); 9] = [
         (Column::Name, "Session"),
         (Column::Id, "ID"),
-        (Column::Created, "Created (UTC)"),
+        (Column::Created, "Created"),
         (Column::Events, "Events"),
         (Column::Checkpoints, "Checkpoints"),
         (Column::Branches, "Branches"),
         (Column::Tokens, "Reported tokens"),
         (Column::Cost, "Est. cost"),
-        (Column::Last, "Last activity (UTC)"),
+        (Column::Last, "Last activity"),
     ];
 
     fn numeric(self) -> bool {
@@ -156,7 +156,7 @@ pub fn Sessions(recorder: Recorder) -> impl IntoView {
                         view!{<th scope="col" class:num=column.numeric() aria-sort=state>
                             <button class="sort" on:click=move |_| sort.update(|(c, d)| {
                                 if *c == column { *d = !*d } else { *c = column; *d = column.numeric() || column == Column::Last || column == Column::Created }
-                            })>{label}<span class="sort-mark" aria-hidden="true">{move || match state() { "descending" => "↓", "ascending" => "↑", _ => "" }}</span></button>
+                            })>{label}{matches!(column, Column::Created | Column::Last).then(|| format!(" ({})", crate::format::zone()))}<span class="sort-mark" aria-hidden="true">{move || match state() { "descending" => "↓", "ascending" => "↑", _ => "" }}</span></button>
                         </th>}
                     }).collect_view()}
                 </tr></thead>

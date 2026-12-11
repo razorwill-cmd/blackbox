@@ -14,6 +14,8 @@ pub enum Page {
     Checkpoints,
     Privacy,
     Storage,
+    Integrations,
+    Settings,
     About,
 }
 
@@ -38,6 +40,10 @@ pub const NAVIGATION: &[Section] = &[
         pages: &[Page::Checkpoints, Page::Privacy, Page::Storage],
     },
     Section {
+        title: "Setup",
+        pages: &[Page::Integrations, Page::Settings],
+    },
+    Section {
         title: "Help",
         pages: &[Page::About],
     },
@@ -54,6 +60,8 @@ impl Page {
             Self::Checkpoints => "checkpoints",
             Self::Privacy => "privacy",
             Self::Storage => "storage",
+            Self::Integrations => "integrations",
+            Self::Settings => "settings",
             Self::About => "about",
         }
     }
@@ -68,6 +76,8 @@ impl Page {
             Self::Checkpoints => "Checkpoints",
             Self::Privacy => "Privacy",
             Self::Storage => "Storage",
+            Self::Integrations => "Integrations",
+            Self::Settings => "Settings",
             Self::About => "About Blackbox",
         }
     }
@@ -83,6 +93,8 @@ impl Page {
             Self::Checkpoints => "rewind",
             Self::Privacy => "shield",
             Self::Storage => "disk",
+            Self::Integrations => "plug",
+            Self::Settings => "gear",
             Self::About => "info",
         }
     }

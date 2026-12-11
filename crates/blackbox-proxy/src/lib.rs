@@ -115,6 +115,7 @@ pub struct RecordingProxy {
     budget: Budget,
     redact: bool,
     listen: Option<std::net::SocketAddr>,
+    executable: Option<String>,
 }
 
 /// Captured bodies are parsed and persisted at most this many at a time.
@@ -126,17 +127,31 @@ const FINALIZERS: usize = 2;
 /// cannot get it within `ADMISSION_WAIT` is refused with 503.
 pub const MAX_INFERENCE_REQUEST: usize = 64 * 1024 * 1024;
 
+/// Whether `base` can be an upstream: an http or https URL with a host and
+/// no query or fragment.
+pub fn valid_upstream(base: &str) -> bool {
+    Url::parse(base).is_ok_and(|url| {
+        matches!(url.scheme(), "http" | "https")
+            && url.has_host()
+            && url.query().is_none()
+            && url.fragment().is_none()
+    })
+}
+
+/// Put `router` behind the same token and origin checks as the history API.
+pub fn protect(router: Router, token: ApiToken) -> Router {
+    router
+        .route_layer(axum::middleware::from_fn_with_state(token, auth::require))
+        .layer(axum::middleware::from_fn(api::check_origin))
+}
+
 impl RecordingProxy {
     pub fn new(upstreams: Upstreams<'_>) -> Result<Self, Error> {
         fn origin(provider: Provider, base: &str) -> Result<(Provider, Url), Error> {
-            let url = Url::parse(base).map_err(|_| Error::Upstream(provider.name()))?;
-            if !matches!(url.scheme(), "http" | "https")
-                || !url.has_host()
-                || url.query().is_some()
-                || url.fragment().is_some()
-            {
+            if !valid_upstream(base) {
                 return Err(Error::Upstream(provider.name()));
             }
+            let url = Url::parse(base).map_err(|_| Error::Upstream(provider.name()))?;
             Ok((provider, url))
         }
         let origins = [
@@ -159,6 +174,7 @@ impl RecordingProxy {
             budget: Budget::new(DEFAULT_MEMORY_BUDGET),
             redact: true,
             listen: None,
+            executable: None,
         })
     }
 
@@ -181,6 +197,12 @@ impl RecordingProxy {
         self
     }
 
+    /// Report the running executable at `/api/recorder`, for setup commands.
+    pub fn with_executable(mut self, path: impl Into<String>) -> Self {
+        self.executable = Some(path.into());
+        self
+    }
+
     /// Current use of the memory budget, also served at `/api/recorder`.
     pub fn memory_stats(&self) -> BudgetStats {
         self.budget.stats()
@@ -197,6 +219,7 @@ impl RecordingProxy {
                     .map_or(0, |d| d.as_millis() as i64),
                 redact: self.redact,
                 listen: self.listen,
+                executable: self.executable.clone(),
                 store: store.clone(),
             },
             token.clone(),

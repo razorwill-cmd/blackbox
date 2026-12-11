@@ -30,7 +30,12 @@ fn current_hash() -> String {
 #[component]
 pub fn Shell(recorder: Recorder) -> impl IntoView {
     let prefs = Preferences::load();
-    let initial = Page::from_hash(&current_hash()).unwrap_or(prefs.page.get_untracked());
+    let initial = Page::from_hash(&current_hash()).unwrap_or_else(|| {
+        prefs
+            .landing
+            .get_untracked()
+            .unwrap_or(prefs.page.get_untracked())
+    });
     let router = Router {
         page: RwSignal::new(initial),
     };
@@ -55,6 +60,8 @@ pub fn Shell(recorder: Recorder) -> impl IntoView {
     });
     provide_context(router);
     provide_context(prefs);
+    provide_context(crate::app::Toasts::new());
+    provide_context(crate::command::OpenPalette(RwSignal::new(0)));
     let main = NodeRef::<leptos::html::Main>::new();
     view! {
         <div class="app" class:collapsed=move || prefs.sidebar_collapsed.get() class:drawer-open=move || drawer.get()>
@@ -66,7 +73,8 @@ pub fn Shell(recorder: Recorder) -> impl IntoView {
             <Sidebar router prefs recorder/>
             <main class="workspace" id="main" tabindex="-1" node_ref=main>
                 <SignedOut recorder/>
-                {move || match router.page.get() {
+                // Changing the clock redraws the page, so every time is shown in the new zone.
+                {move || { prefs.clock.track(); match router.page.get() {
                     Page::Overview => view!{<pages::Overview recorder/>}.into_any(),
                     Page::Sessions => view!{<pages::Sessions recorder/>}.into_any(),
                     Page::Timeline => view!{<pages::TimelinePage recorder/>}.into_any(),
@@ -75,10 +83,14 @@ pub fn Shell(recorder: Recorder) -> impl IntoView {
                     Page::Checkpoints => view!{<pages::Checkpoints recorder/>}.into_any(),
                     Page::Privacy => view!{<pages::Privacy/>}.into_any(),
                     Page::Storage => view!{<pages::Storage/>}.into_any(),
+                    Page::Integrations => view!{<pages::Integrations recorder/>}.into_any(),
+                    Page::Settings => view!{<pages::Settings/>}.into_any(),
                     Page::About => view!{<pages::About/>}.into_any(),
-                }}
+                }}}
             </main>
-            <StatusBar recorder/>
+            {move || { prefs.clock.track(); view!{<StatusBar recorder/>} }}
+            <crate::command::Commands recorder/>
+            <crate::app::ToastRegion/>
         </div>
     }
 }
@@ -161,6 +173,9 @@ fn Toolbar(recorder: Recorder, drawer: RwSignal<bool>) -> impl IntoView {
                 <BranchSelect recorder/>
             </div>
             <div class="toolbar-actions">
+                <button class="button palette-button" title="Command palette (Ctrl K or ⌘ K)" aria-keyshortcuts="Control+K Meta+K"
+                    on:click={move |_| expect_context::<crate::command::OpenPalette>().0.update(|n| *n += 1)}>
+                    <Icon name="search"/><span class="palette-hint">"Search"</span><kbd>"Ctrl K"</kbd></button>
                 <div class="connection" role="status" aria-live="polite" data-state=move || connection_state(recorder).0
                     title="Connection from this page to the recorder's live event feed">
                     <i aria-hidden="true"></i><span>{move || connection_state(recorder).1}</span>
@@ -219,7 +234,7 @@ fn StatusBar(recorder: Recorder) -> impl IntoView {
                 format!("{n} {}", if n == 1 { "branch" } else { "branches" })
             }}</span>
             <span class="status-item wide" title="Time of the newest recorded event in this session">
-                {move || last.get().map(|ms| format!("Last event {} UTC", time(ms))).unwrap_or_else(|| "Nothing recorded yet".into())}</span>
+                {move || last.get().map(|ms| format!("Last event {} {}", time(ms), crate::format::zone())).unwrap_or_else(|| "Nothing recorded yet".into())}</span>
             <span class="status-spacer"></span>
             <span class="status-item">{concat!("v", env!("CARGO_PKG_VERSION"))}</span>
         </footer>

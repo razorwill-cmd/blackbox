@@ -280,6 +280,73 @@ pub fn bucket_size(span_ms: i64) -> i64 {
         .unwrap_or(BUCKET_SIZES[BUCKET_SIZES.len() - 1])
 }
 
+/// What `.blackbox/config.toml` may set. Unknown keys are an error, so a
+/// typo is never silently ignored. Unset values take the built-in default.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConfigFile {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_budget_mib: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redact: Option<bool>,
+    #[serde(default, skip_serializing_if = "ConfigUpstreams::is_empty")]
+    pub upstreams: ConfigUpstreams,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConfigUpstreams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub openai: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anthropic: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub llama: Option<String>,
+}
+
+impl ConfigUpstreams {
+    pub fn is_empty(&self) -> bool {
+        self.openai.is_none() && self.anthropic.is_none() && self.llama.is_none()
+    }
+}
+
+/// The settings `blackbox start` runs with, after flags, file and defaults.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecorderSettings {
+    pub port: u16,
+    pub memory_budget_mib: u64,
+    pub redact: bool,
+    pub upstreams: UpstreamUrls,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpstreamUrls {
+    pub openai: String,
+    pub anthropic: String,
+    pub llama: String,
+}
+
+/// `GET /api/config`: the recorder's settings file and what it means.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecorderConfig {
+    /// The file, relative to the project.
+    pub path: String,
+    /// What the file sets now.
+    pub file: ConfigFile,
+    /// What this server is running with.
+    pub running: RecorderSettings,
+    /// What `blackbox start` would run with now, with the same flags.
+    /// Differences from `running` take effect after a restart.
+    pub next: RecorderSettings,
+    /// The built-in defaults.
+    pub defaults: RecorderSettings,
+    /// Settings this server's command-line flags set, which override the
+    /// file: `port`, `memory_budget_mib`, `redact`, `upstreams.openai`, ...
+    pub flags: Vec<String>,
+}
+
 /// One path a restore would change.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RestoreChange {
@@ -365,6 +432,12 @@ pub struct PrivacyStatus {
 /// memory, not the process's resident memory.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecorderStatus {
+    /// The project directory being recorded.
+    #[serde(default)]
+    pub project: String,
+    /// The running `blackbox` executable, when the server reported it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executable: Option<String>,
     pub session_id: i64,
     pub branch_id: i64,
     pub started_at_ms: i64,

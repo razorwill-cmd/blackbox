@@ -44,7 +44,27 @@ const WINDOWS: [(&str, &str, Option<i64>); 4] = [
 
 #[component]
 pub fn Timeline(recorder: Recorder) -> impl IntoView {
-    let mode = RwSignal::new(Mode::Graph);
+    let prefs = expect_context::<crate::prefs::Preferences>();
+    let mode = RwSignal::new(match prefs.timeline_view.get_untracked() {
+        crate::prefs::TimelineView::Graph => Mode::Graph,
+        crate::prefs::TimelineView::List => Mode::List,
+    });
+    // Without "follow latest", pin the newest event once it loads, so new
+    // traffic does not move the selection.
+    if !prefs.follow_latest.get_untracked() {
+        Effect::new(move |pinned: Option<bool>| {
+            if pinned == Some(true) || recorder.cursor.get_untracked().is_some() {
+                return true;
+            }
+            match recorder.active.with(|e| e.as_ref().map(|e| e.id)) {
+                Some(id) => {
+                    recorder.cursor.set(Some(id));
+                    true
+                }
+                None => false,
+            }
+        });
+    }
     let zoom = RwSignal::new(DEFAULT_ZOOM);
     let fullscreen = RwSignal::new(false);
     let index = Memo::new(move |_| {
@@ -380,7 +400,7 @@ fn Graph(recorder: Recorder, zoom: RwSignal<f64>) -> impl IntoView {
                             let (top, h) = *lanes.get(&e.branch_id)?;
                             let id = e.id;
                             let kind = event_type(e);
-                            let label = format!("{kind} #{id} · {} UTC", time(e.created_at_ms));
+                            let label = format!("{kind} #{id} · {} {}", time(e.created_at_ms), crate::format::zone());
                             Some(view!{<button class="point" class:mini=dense || folded.contains(&e.branch_id) data-event=id data-kind=kind
                                 class:active=move || recorder.active.with(|e| e.as_ref().is_some_and(|e| e.id == id))
                                 aria-label=label.clone() title=label style:left=format!("{}px", x(i)) style:top=format!("{}px", top + h / 2.0)
@@ -392,7 +412,7 @@ fn Graph(recorder: Recorder, zoom: RwSignal<f64>) -> impl IntoView {
         </div>
     </div>
     <div class="legend"><span><i class="req"></i>"Request"</span><span><i class="res"></i>"Response"</span><span><i class="snap"></i>"Checkpoint"</span>
-        <small>{move || if recorder.visible.with(Vec::is_empty) { if recorder.loading.get() { "Loading…" } else { "No matching events" } } else { "UTC · ← → to step" }}</small>
+        <small>{move || if recorder.visible.with(Vec::is_empty) { if recorder.loading.get() { "Loading…".to_owned() } else { "No matching events".to_owned() } } else { format!("{} · ← → to step", crate::format::zone()) }}</small>
     </div>}
 }
 
@@ -474,6 +494,6 @@ fn List(recorder: Recorder, fullscreen: RwSignal<bool>) -> impl IntoView {
                 }}
             </ol>
         </div>
-        <div class="legend"><small>{move || format!("{} events · UTC · ↑ ↓ to step", total.get())}</small></div>
+        <div class="legend"><small>{move || format!("{} events · {} · ↑ ↓ to step", total.get(), crate::format::zone())}</small></div>
     }
 }

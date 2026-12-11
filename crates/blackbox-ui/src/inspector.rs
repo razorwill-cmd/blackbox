@@ -71,7 +71,7 @@ pub fn Inspector(recorder: Recorder) -> impl IntoView {
                 {move || recorder.active.get().map(|e| {
                     let kind = event_type(&e);
                     view!{<div class="event-line"><span class="kind" data-kind=kind>{kind}</span><code>{format!("#{}", e.id)}</code>
-                        <time>{format!("{} UTC", time(e.created_at_ms))}</time></div>}
+                        <time>{format!("{} {}", time(e.created_at_ms), crate::format::zone())}</time></div>}
                 })}
             </div>
             {move || match recorder.active.get() {

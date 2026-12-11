@@ -190,3 +190,36 @@
   :root { --transition: 0ms; }
   *, *::before, *::after { animation: none !important; transition: none !important; scroll-behavior: auto !important; }
 }
+
+/* Accent choices. Text colours meet 4.5:1 on every surface and on their own
+   soft background, in dark and light themes. Cyan is the default above. */
+:root[data-accent=blue] { --accent: #60a5fa; --accent-text: #93c5fd; }
+:root[data-accent=violet] { --accent: #a78bfa; --accent-text: #c4b5fd; }
+:root[data-accent=green] { --accent: #4ade80; --accent-text: #86efac; }
+:root[data-accent=amber] { --accent: #fbbf24; --accent-text: #fcd34d; }
+:root[data-accent=blue][data-theme=light] { --accent: #1d4ed8; --accent-text: #1d4ed8; }
+:root[data-accent=violet][data-theme=light] { --accent: #6d28d9; --accent-text: #6d28d9; }
+:root[data-accent=green][data-theme=light] { --accent: #15803d; --accent-text: #166534; }
+:root[data-accent=amber][data-theme=light] { --accent: #b45309; --accent-text: #92400e; }
+@media (prefers-color-scheme: light) {
+  :root[data-accent=blue][data-theme=system] { --accent: #1d4ed8; --accent-text: #1d4ed8; }
+  :root[data-accent=violet][data-theme=system] { --accent: #6d28d9; --accent-text: #6d28d9; }
+  :root[data-accent=green][data-theme=system] { --accent: #15803d; --accent-text: #166534; }
+  :root[data-accent=amber][data-theme=system] { --accent: #b45309; --accent-text: #92400e; }
+}
+:root:is([data-accent=blue], [data-accent=violet], [data-accent=green], [data-accent=amber]) {
+  --accent-soft: color-mix(in srgb, var(--accent) 14%, var(--surface));
+  --accent-border: color-mix(in srgb, var(--accent) 42%, var(--surface));
+  --track: var(--accent);
+}
+
+/* Density and text size. */
+:root[data-density=compact] { --control-height: 26px; --space-3: 9px; --space-4: 12px; --space-5: 18px; }
+:root[data-text=small] { --text-xs: 10px; --text-sm: 11px; --text-md: 12px; --text-lg: 14px; --text-xl: 18px; }
+:root[data-text=large] { --text-xs: 12px; --text-sm: 14px; --text-md: 15px; --text-lg: 17px; --text-xl: 23px; }
+
+/* Reduce motion even when the system allows it. */
+:root[data-motion=reduce] { --transition: 0ms; }
+:root[data-motion=reduce] *, :root[data-motion=reduce] *::before, :root[data-motion=reduce] *::after {
+  animation: none !important; transition: none !important; scroll-behavior: auto !important;
+}

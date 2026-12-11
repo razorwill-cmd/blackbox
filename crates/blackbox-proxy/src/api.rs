@@ -69,6 +69,7 @@ pub(crate) struct RecorderInfo {
     pub redact: bool,
     /// The address the server listens on, when the caller reported it.
     pub listen: Option<std::net::SocketAddr>,
+    pub executable: Option<String>,
     pub store: Store,
 }
 
@@ -85,6 +86,8 @@ pub(crate) fn recorder_routes(info: RecorderInfo, token: ApiToken) -> Router {
 async fn recorder_status(State(info): State<RecorderInfo>) -> Json<RecorderStatus> {
     let budget = info.budget.stats();
     Json(RecorderStatus {
+        project: info.store.project_root().display().to_string(),
+        executable: info.executable.clone(),
         session_id: info.session_id,
         branch_id: info.branch_id,
         started_at_ms: info.started_at_ms,

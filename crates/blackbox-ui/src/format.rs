@@ -1,13 +1,55 @@
 //! Text formatting shared by every page. Pure functions, tested natively.
 #![cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 
+use std::cell::Cell;
+
+thread_local! {
+    static LOCAL: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Show times in this computer's time zone instead of UTC.
+pub fn use_local_time(local: bool) {
+    LOCAL.with(|l| l.set(local));
+}
+
+/// The zone times are shown in, for labels: "UTC" or "local".
+pub fn zone() -> &'static str {
+    if LOCAL.with(Cell::get) {
+        "local"
+    } else {
+        "UTC"
+    }
+}
+
+/// Milliseconds moved into the display zone.
+fn shift(ms: i64) -> i64 {
+    if LOCAL.with(Cell::get) {
+        ms - offset_minutes(ms) * 60_000
+    } else {
+        ms
+    }
+}
+
+/// Minutes UTC is ahead of local time at `ms`, as JavaScript reports it.
+#[cfg(target_arch = "wasm32")]
+fn offset_minutes(ms: i64) -> i64 {
+    js_sys::Date::new(&(ms as f64).into()).get_timezone_offset() as i64
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn offset_minutes(_: i64) -> i64 {
+    0
+}
+
 pub fn time(ms: i64) -> String {
+    let ms = shift(ms);
     let sec = ms.div_euclid(1000).rem_euclid(86400);
     format!("{:02}:{:02}:{:02}", sec / 3600, sec / 60 % 60, sec % 60)
 }
 
-/// `YYYY-MM-DD HH:MM` in UTC, for times that may be days apart.
+/// `YYYY-MM-DD HH:MM` in the display zone, for times that may be days apart.
 pub fn date_time(ms: i64) -> String {
+    let ms = shift(ms);
     let days = ms.div_euclid(86_400_000);
     let (year, month, day) = civil_from_days(days);
     let sec = ms.div_euclid(1000).rem_euclid(86400);

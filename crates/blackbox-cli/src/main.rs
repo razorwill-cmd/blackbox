@@ -1,5 +1,6 @@
 mod assets;
 mod config;
+mod config_api;
 
 use std::path::PathBuf;
 
@@ -121,7 +122,7 @@ async fn main() -> Result<()> {
                 anthropic: anthropic_upstream,
                 llama: llama_upstream,
             };
-            let settings = config::resolve(config::load(&project)?, flags)?;
+            let settings = config::resolve(config::load(&project)?, flags.clone())?;
             let port = settings.port;
             let proxy = blackbox_proxy::RecordingProxy::new(blackbox_proxy::Upstreams {
                 openai: &settings.upstreams.openai,
@@ -132,6 +133,10 @@ async fn main() -> Result<()> {
             let listener =
                 tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await?;
             let proxy = proxy.with_listen_address(listener.local_addr()?);
+            let proxy = match std::env::current_exe() {
+                Ok(path) => proxy.with_executable(path.display().to_string()),
+                Err(_) => proxy,
+            };
             let proxy = if settings.redact {
                 proxy
             } else {
@@ -144,6 +149,14 @@ async fn main() -> Result<()> {
             let (session, branch) = store.create_session("Proxy").await?;
             let app = proxy
                 .router(store, &branch, token.clone())
+                .merge(config_api::routes(
+                    config_api::ConfigState {
+                        project: project.clone(),
+                        flags,
+                        running: settings.clone(),
+                    },
+                    token.clone(),
+                ))
                 .fallback(axum::routing::get(assets::serve));
             let address = listener.local_addr()?;
             tracing::info!(%address, session_id = session.id, "Blackbox proxy listening");

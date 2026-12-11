@@ -112,7 +112,7 @@ pub fn Checkpoints(recorder: Recorder) -> impl IntoView {
                 } else {
                     view!{<table class="data-table">
                         <caption class="sr-only">"Checkpoints, newest first. Choose one to preview restoring it."</caption>
-                        <thead><tr>{["Event", "Time (UTC)", "Branch", "Reason", "Snapshot", ""].into_iter()
+                        <thead><tr>{["Event".to_owned(), format!("Time ({})", crate::format::zone()), "Branch".into(), "Reason".into(), "Snapshot".into(), String::new()].into_iter()
                             .map(|h| view!{<th scope="col"><span class="th">{h}</span></th>}).collect_view()}</tr></thead>
                         <tbody>
                             <For each=move || shown.get() key=|r| r.event_id let:row>
@@ -152,11 +152,11 @@ pub fn Checkpoints(recorder: Recorder) -> impl IntoView {
                     } else {
                         view!{<table class="data-table">
                             <caption class="sr-only">"Safety snapshots, newest first"</caption>
-                            <thead><tr>{["Saved (UTC)", "Snapshot", ""].into_iter()
+                            <thead><tr>{[format!("Saved ({})", crate::format::zone()), "Snapshot".into(), String::new()].into_iter()
                                 .map(|h| view!{<th scope="col"><span class="th">{h}</span></th>}).collect_view()}</tr></thead>
                             <tbody>{list.into_iter().map(|r| {
                                 let when = date_time(r.created_at_ms);
-                                let chosen = Target { snapshot: r.snapshot_id.clone(), title: format!("the safety snapshot from {when} UTC") };
+                                let chosen = Target { snapshot: r.snapshot_id.clone(), title: format!("the safety snapshot from {when} {}", crate::format::zone()) };
                                 let mine = chosen.clone();
                                 view!{<tr class:current=move || target.with(|t| t.as_ref() == Some(&mine))>
                                     <td class="mono">{when}</td>

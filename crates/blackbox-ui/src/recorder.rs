@@ -1,6 +1,6 @@
 use std::{collections::BTreeMap, pin::Pin, sync::Arc};
 
-use blackbox_core::{Branch, Event, EventKind, Session, WsMessage};
+use blackbox_core::{Branch, Event, Session, WsMessage};
 use futures_util::{Sink, StreamExt, future::poll_fn};
 use gloo_net::{
     http::{Request, Response},
@@ -35,25 +35,7 @@ pub async fn get<T: DeserializeOwned>(path: &str) -> Result<T, ApiError> {
     decode(Request::get(path).send().await?).await
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Filter {
-    All,
-    Requests,
-    Responses,
-    Checkpoints,
-}
-
-impl Filter {
-    pub fn matches(self, e: &Event) -> bool {
-        matches!(
-            (self, &e.kind),
-            (Self::All, _)
-                | (Self::Requests, EventKind::Request { .. })
-                | (Self::Responses, EventKind::Response { .. })
-                | (Self::Checkpoints, EventKind::Snapshot)
-        )
-    }
-}
+pub use crate::filter::{Criteria, Kind as Filter};
 
 #[derive(Clone, Copy)]
 pub struct Recorder {
@@ -63,6 +45,8 @@ pub struct Recorder {
     pub session: RwSignal<Option<i64>>,
     pub branch: RwSignal<Option<i64>>,
     pub filter: RwSignal<Filter>,
+    /// Search, provider, status, snapshot and time filters.
+    pub criteria: RwSignal<Criteria>,
     /// None follows the newest visible event. Explicit selections stay pinned.
     pub cursor: RwSignal<Option<i64>>,
     pub connection: RwSignal<&'static str>,
@@ -82,14 +66,21 @@ impl Recorder {
         let branch = RwSignal::new(None);
         let cursor = RwSignal::new(None);
         let filter = RwSignal::new(Filter::All);
+        let criteria = RwSignal::new(Criteria::default());
         let visible = Memo::new(move |_| {
             let selected = branch.get();
             let kind = filter.get();
-            events.with(|map| {
-                map.values()
-                    .filter(|e| selected.is_none_or(|b| e.branch_id == b) && kind.matches(e))
-                    .cloned()
-                    .collect::<Vec<_>>()
+            criteria.with(|criteria| {
+                events.with(|map| {
+                    map.values()
+                        .filter(|e| {
+                            selected.is_none_or(|b| e.branch_id == b)
+                                && kind.matches(e)
+                                && criteria.matches(e, map)
+                        })
+                        .cloned()
+                        .collect::<Vec<_>>()
+                })
             })
         });
         let active = Memo::new(move |_| {
@@ -109,6 +100,7 @@ impl Recorder {
             branch,
             cursor,
             filter,
+            criteria,
             visible,
             active,
             connection: RwSignal::new("Connecting"),
@@ -161,6 +153,7 @@ impl Recorder {
         }
         self.session.set(Some(id));
         self.filter.set(Filter::All);
+        self.criteria.set(Criteria::default());
         self.branch.set(None);
         self.cursor.set(None);
         self.events.update(BTreeMap::clear);

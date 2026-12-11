@@ -3,7 +3,10 @@ use leptos::prelude::*;
 
 use super::PageHeader;
 use crate::{
-    app::{Icon, count, dollars, event_type, summary, time},
+    analytics::{self, Bin},
+    app::{Icon, bounded, count, dollars, event_type, summary, time},
+    charts::{CostLine, Ranking, Series, StackedBars},
+    prefs::Preferences,
     recorder::Recorder,
     route::Page,
     shell::Router,
@@ -11,9 +14,102 @@ use crate::{
 
 /// How many of the newest events the overview lists.
 const RECENT: usize = 8;
+/// Time buckets in the activity charts.
+const BUCKETS: usize = 24;
+
+/// Everything the overview can show, in order: (ID, title, explanation).
+const ITEMS: [(&str, &str, &str); 12] = [
+    (
+        "events",
+        "Total events",
+        "Every request, response and checkpoint recorded in this session.",
+    ),
+    (
+        "checkpoints",
+        "Checkpoints",
+        "Workspace snapshots: one before each turn that can use tools, plus manual ones.",
+    ),
+    (
+        "tokens",
+        "Reported tokens",
+        "Input plus output tokens the provider reported. ≥ means some responses reported no usage; — means none did.",
+    ),
+    (
+        "cost",
+        "Estimated cost",
+        "Estimated from list prices, not your invoice. ≥ means some responses could not be priced; — means none could.",
+    ),
+    (
+        "failed",
+        "Failed responses",
+        "Responses with an HTTP status of 400 or more, such as rate limits and overloads.",
+    ),
+    (
+        "incomplete",
+        "Incomplete recordings",
+        "Bodies that ended early (a dropped connection) or were stored only as a size placeholder because they were too large or memory was short.",
+    ),
+    (
+        "activity",
+        "Activity over time",
+        "Requests, responses and checkpoints per time slice.",
+    ),
+    (
+        "token-chart",
+        "Tokens over time",
+        "Reported input and output tokens per time slice. Responses without reported usage add nothing.",
+    ),
+    (
+        "cost-chart",
+        "Estimated cost over time",
+        "Running total of the estimated cost.",
+    ),
+    (
+        "providers",
+        "Providers",
+        "Requests sent to each provider route.",
+    ),
+    (
+        "models",
+        "Models",
+        "Requests per model named in the request body.",
+    ),
+    (
+        "recent",
+        "Recent activity",
+        "The newest events. Select one to open it on the timeline.",
+    ),
+];
+
+fn info(id: &str) -> (&'static str, &'static str) {
+    ITEMS
+        .iter()
+        .find(|item| item.0 == id)
+        .map(|item| (item.1, item.2))
+        .unwrap_or(("", ""))
+}
+
+#[derive(Clone, PartialEq, Default)]
+struct Totals {
+    events: u64,
+    requests: u64,
+    responses: u64,
+    checkpoints: u64,
+    failed: u64,
+    incomplete: u64,
+    expected: u64,
+    reported: u64,
+    priced: u64,
+    input: u64,
+    output: u64,
+    micros: u64,
+}
 
 #[component]
 pub fn Overview(recorder: Recorder) -> impl IntoView {
+    let prefs = expect_context::<Preferences>();
+    let customizing = RwSignal::new(false);
+    let shown = move |id: &'static str| prefs.hidden.with(|hidden| !hidden.iter().any(|h| h == id));
     let subtitle = Signal::derive(move || {
         let id = recorder.session.get();
         recorder
@@ -24,119 +120,178 @@ pub fn Overview(recorder: Recorder) -> impl IntoView {
                 None => "No recording session yet".into(),
             })
     });
-    view! {
-        <PageHeader title="Overview" subtitle/>
-        {move || recorder.sessions_error.get().or_else(|| recorder.history_error.get())
-            .filter(|_| !recorder.signed_out.get())
-            .map(|msg| view!{
-                <div class="banner danger" role="alert">{msg}<button class="button" on:click=move |_| recorder.refresh()>"Retry"</button></div>
-            })}
-        <Metrics recorder/>
-        <Recent recorder/>
-    }
-}
-
-#[component]
-fn Metrics(recorder: Recorder) -> impl IntoView {
-    let metrics = Memo::new(move |_| {
+    let totals = Memo::new(move |_| {
         recorder.events.with(|rows| {
-            let (mut req, mut res, mut snap) = (0, 0, 0);
-            let (mut input, mut output, mut micros) = (0_u64, 0_u64, 0_u64);
-            let (mut measured, mut priced, mut billable) = (0, 0, 0);
+            let mut t = Totals::default();
             for e in rows.values() {
+                t.events += 1;
+                if e.http.as_ref().is_some_and(|h| !h.complete) || body_omitted(&e.kind) {
+                    t.incomplete += 1;
+                }
                 match &e.kind {
-                    EventKind::Request { .. } => req += 1,
-                    EventKind::Snapshot => snap += 1,
-                    EventKind::Response { usage, .. } => {
-                        res += 1;
+                    EventKind::Request { .. } => t.requests += 1,
+                    EventKind::Snapshot => t.checkpoints += 1,
+                    EventKind::Response { usage, status, .. } => {
+                        t.responses += 1;
+                        if *status >= 400 {
+                            t.failed += 1;
+                        }
                         if crate::comparison::expects_usage(e) {
-                            billable += 1;
+                            t.expected += 1;
                         }
                         if let Some(u) = usage {
-                            measured += 1;
-                            input = input.saturating_add(u.input_tokens);
-                            output = output.saturating_add(u.output_tokens);
+                            t.reported += 1;
+                            t.input = t.input.saturating_add(u.input_tokens);
+                            t.output = t.output.saturating_add(u.output_tokens);
                             if let Some(cost) = u.cost_usd_micros {
-                                priced += 1;
-                                micros = micros.saturating_add(cost);
+                                t.priced += 1;
+                                t.micros = t.micros.saturating_add(cost);
                             }
                         }
                     }
                 }
             }
-            // Unknown is not zero, and a partial total is only a lower bound.
-            let reported = |known, value: String| {
-                if known == 0 {
-                    "—".to_string()
-                } else if known < billable {
-                    format!("≥ {value}")
-                } else {
-                    value
-                }
-            };
-            let branches = recorder.branches.with(|b| b.len());
-            [
-                (
-                    count(rows.len() as u64),
-                    format!("{req} requests · {res} responses"),
-                ),
-                (
-                    count(snap),
-                    format!(
-                        "{branches} recording {}",
-                        if branches == 1 { "branch" } else { "branches" }
-                    ),
-                ),
-                (
-                    reported(measured, count(input.saturating_add(output))),
-                    if measured == 0 {
-                        "No usage reported".into()
-                    } else {
-                        format!("{} input · {} output", count(input), count(output))
-                    },
-                ),
-                (
-                    reported(priced, dollars(micros)),
-                    if priced == 0 {
-                        "No priced model in this session".into()
-                    } else {
-                        format!("From list prices · {priced} of {billable} responses priced")
-                    },
-                ),
-            ]
+            t
         })
     });
-    const CARDS: [(&str, &str, &str); 4] = [
-        (
-            "Total events",
-            "events",
-            "Every request, response and checkpoint recorded in this session.",
-        ),
-        (
-            "Checkpoints",
-            "checkpoint",
-            "Workspace snapshots: one before each turn that can use tools, plus manual ones.",
-        ),
-        (
-            "Reported tokens",
-            "tokens",
-            "Input plus output tokens the provider reported. ≥ means some responses reported no usage; — means none did.",
-        ),
-        (
-            "Estimated cost",
-            "cost",
-            "Estimated from list prices, not your invoice. ≥ means some responses could not be priced; — means none could.",
-        ),
+    let bins = Signal::derive(move || {
+        recorder
+            .events
+            .with(|map| analytics::bins(map.values().map(|e| e.as_ref()), BUCKETS))
+    });
+    let providers = Signal::derive(move || {
+        recorder
+            .events
+            .with(|map| analytics::providers(map.values().map(|e| e.as_ref())))
+    });
+    let models = Signal::derive(move || {
+        recorder
+            .events
+            .with(|map| analytics::models(map.values().map(|e| e.as_ref())))
+    });
+    let expected = Signal::derive(move || totals.with(|t| t.expected));
+    let branches = move || recorder.branches.with(|b| b.len());
+
+    let card = move |id: &'static str,
+                     value: Signal<String>,
+                     detail: Signal<String>,
+                     icon: &'static str| {
+        let (label, help) = info(id);
+        view! {
+            <Show when=move || shown(id)>
+                <article class="metric" title=help>
+                    <div class="metric-label">{label}<Icon name=icon/></div>
+                    <strong class="metric-value">{move || value.get()}</strong>
+                    <small class="metric-detail">{move || detail.get()}</small>
+                </article>
+            </Show>
+        }
+    };
+    let t = move |f: fn(&Totals) -> String| Signal::derive(move || totals.with(f));
+    static ACTIVITY: [Series; 3] = [
+        Series {
+            label: "Requests",
+            class: "series-1",
+            value: |b: &Bin| b.requests,
+        },
+        Series {
+            label: "Responses",
+            class: "series-2",
+            value: |b: &Bin| b.responses,
+        },
+        Series {
+            label: "Checkpoints",
+            class: "series-3",
+            value: |b: &Bin| b.checkpoints,
+        },
     ];
-    view! {<section class="metrics" aria-label="Session metrics">
-        {CARDS.into_iter().enumerate().map(|(i, (label, icon, help))| view!{
-            <article class="metric" title=help>
-                <div class="metric-label">{label}<Icon name=icon/></div>
-                <strong class="metric-value">{move || metrics.with(|m| m[i].0.clone())}</strong>
-                <small class="metric-detail">{move || metrics.with(|m| m[i].1.clone())}</small>
-            </article>
-        }).collect_view()}
-    </section>}
+    static TOKENS: [Series; 2] = [
+        Series {
+            label: "Input",
+            class: "series-1",
+            value: |b: &Bin| b.input_tokens,
+        },
+        Series {
+            label: "Output",
+            class: "series-4",
+            value: |b: &Bin| b.output_tokens,
+        },
+    ];
+    view! {
+        <PageHeader title="Overview" subtitle>
+            <button class="button" aria-expanded=move || customizing.get().to_string() aria-controls="customize"
+                on:click=move |_| customizing.update(|c| *c = !*c)>"Customize"</button>
+        </PageHeader>
+        {move || recorder.sessions_error.get().or_else(|| recorder.history_error.get())
+            .filter(|_| !recorder.signed_out.get())
+            .map(|msg| view!{
+                <div class="banner danger" role="alert">{msg}<button class="button" on:click=move |_| recorder.refresh()>"Retry"</button></div>
+            })}
+        <Show when=move || customizing.get()>
+            <fieldset class="panel customize" id="customize">
+                <legend class="sr-only">"Choose what the overview shows"</legend>
+                <div class="customize-items">
+                    {ITEMS.into_iter().map(|(id, label, _)| view!{
+                        <label class="check"><input type="checkbox" prop:checked=move || shown(id)
+                            on:change=move |ev| {
+                                let on = event_target_checked(&ev);
+                                prefs.hidden.update(|hidden| {
+                                    hidden.retain(|h| h != id);
+                                    if !on { hidden.push(id.into()); }
+                                });
+                            }/>{label}</label>
+                    }).collect_view()}
+                </div>
+                <button class="button" on:click=move |_| prefs.hidden.set(Vec::new())>"Reset to default"</button>
+            </fieldset>
+        </Show>
+        <section class="metrics" aria-label="Session metrics">
+            {card("events", t(|t| count(t.events)), t(|t| format!("{} requests · {} responses", t.requests, t.responses)), "events")}
+            {card("checkpoints", t(|t| count(t.checkpoints)), Signal::derive(move || {
+                let n = branches();
+                format!("{n} recording {}", if n == 1 { "branch" } else { "branches" })
+            }), "checkpoint")}
+            {card("tokens", t(|t| bounded(t.reported, t.expected, count(t.input.saturating_add(t.output)))),
+                t(|t| if t.reported == 0 { "No usage reported".into() } else { format!("{} input · {} output", count(t.input), count(t.output)) }), "tokens")}
+            {card("cost", t(|t| bounded(t.priced, t.expected, dollars(t.micros))),
+                t(|t| if t.priced == 0 { "No priced model in this session".into() } else { format!("List prices · {} of {} priced", t.priced, t.expected) }), "cost")}
+            {card("failed", t(|t| count(t.failed)), t(|t| format!("of {} responses", t.responses)), "events")}
+            {card("incomplete", t(|t| count(t.incomplete)), t(|_| "Interrupted or omitted bodies".into()), "diff")}
+        </section>
+        <div class="chart-grid">
+            <ChartPanel id="activity"><StackedBars bins series=&ACTIVITY unit="events" empty="Nothing recorded yet."/></ChartPanel>
+            <ChartPanel id="token-chart"><StackedBars bins series=&TOKENS unit="tokens" empty="No response in this session reported token usage."/></ChartPanel>
+            <ChartPanel id="cost-chart"><CostLine bins expected/></ChartPanel>
+            <ChartPanel id="providers"><Ranking rows=providers unit="requests" empty="No requests recorded yet."/></ChartPanel>
+            <ChartPanel id="models"><Ranking rows=models unit="requests" empty="No requests recorded yet."/></ChartPanel>
+        </div>
+        <Show when=move || shown("recent")><Recent recorder/></Show>
+    }
+}
+
+/// A titled chart that the user can hide.
+#[component]
+fn ChartPanel(id: &'static str, children: ChildrenFn) -> impl IntoView {
+    let prefs = expect_context::<Preferences>();
+    let (title, help) = info(id);
+    view! {
+        <Show when=move || prefs.hidden.with(|hidden| !hidden.iter().any(|h| h == id))>
+            <section class="panel chart-panel" aria-label=title>
+                <div class="panel-head"><div class="heading"><Icon name="chart"/><h2>{title}</h2></div>
+                    <span class="help" title=help aria-label=format!("About {title}: {help}") role="img">"?"</span></div>
+                <div class="chart-body">{children()}</div>
+            </section>
+        </Show>
+    }
+}
+
+fn body_omitted(kind: &EventKind) -> bool {
+    match kind {
+        EventKind::Request { body, .. } | EventKind::Response { body, .. } => {
+            body.get("omitted").is_some_and(|v| v.is_string())
+        }
+        EventKind::Snapshot => false,
+    }
 }
 
 #[component]

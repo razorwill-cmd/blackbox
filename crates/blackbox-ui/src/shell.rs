@@ -68,6 +68,7 @@ pub fn Shell(recorder: Recorder) -> impl IntoView {
                 <SignedOut recorder/>
                 {move || match router.page.get() {
                     Page::Overview => view!{<pages::Overview recorder/>}.into_any(),
+                    Page::Sessions => view!{<pages::Sessions recorder/>}.into_any(),
                     Page::Timeline => view!{<pages::TimelinePage recorder/>}.into_any(),
                     Page::About => view!{<pages::About/>}.into_any(),
                 }}
@@ -96,7 +97,7 @@ fn BranchSelect(recorder: Recorder) -> impl IntoView {
     view! {
         <label class="field select-field branch-field">
             <Icon name="branch"/><span class="sr-only">"Branch"</span>
-            <select aria-label="Branch" disabled=move || recorder.branches.with(|b| b.len() < 2)
+            <select aria-label="Branch" disabled={move || recorder.branches.with(|b| b.len() < 2)}
                 on:change=move |ev| {
                     recorder.branch.set(event_target_value(&ev).parse().ok());
                     recorder.cursor.set(None);

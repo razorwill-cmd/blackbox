@@ -1,11 +1,27 @@
+#[cfg(any(target_arch = "wasm32", test))]
+mod analytics;
 #[cfg(target_arch = "wasm32")]
 mod app;
+#[cfg(target_arch = "wasm32")]
+mod charts;
 #[cfg(any(target_arch = "wasm32", test))]
 mod comparison;
 #[cfg(target_arch = "wasm32")]
+mod event_tabs;
+#[cfg(target_arch = "wasm32")]
+mod files;
+#[cfg(any(target_arch = "wasm32", test))]
+mod filter;
+#[cfg(any(target_arch = "wasm32", test))]
+mod format;
+#[cfg(target_arch = "wasm32")]
 mod inspector;
+#[cfg(any(target_arch = "wasm32", test))]
+mod jsonview;
 #[cfg(target_arch = "wasm32")]
 mod pages;
+#[cfg(any(target_arch = "wasm32", test))]
+mod patch;
 #[cfg(any(target_arch = "wasm32", test))]
 mod prefs;
 #[cfg(target_arch = "wasm32")]

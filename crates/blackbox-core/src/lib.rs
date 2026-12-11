@@ -133,6 +133,53 @@ pub struct SnapshotRecord {
 
 pub const PRE_REWIND_SAFETY: &str = "pre_rewind_safety";
 
+/// Whether a response answers an inference call, so the provider should have
+/// reported token usage. Health checks, model listings and token counting
+/// report none, and failed calls are not billed.
+pub fn expects_usage(method: &str, path_and_query: &str, status: u16) -> bool {
+    let path = path_and_query.split('?').next().unwrap_or_default();
+    let path = path.trim_end_matches('/');
+    method == "POST"
+        && (200..300).contains(&status)
+        && [
+            "/chat/completions",
+            "/responses",
+            "/messages",
+            "/completions",
+            "/completion",
+        ]
+        .iter()
+        .any(|suffix| path.ends_with(suffix))
+}
+
+/// Totals for one recording session, computed by the store without
+/// transferring any request or response body.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct SessionStats {
+    pub session_id: i64,
+    pub events: u64,
+    pub requests: u64,
+    pub responses: u64,
+    pub checkpoints: u64,
+    pub branches: u64,
+    /// Responses with an HTTP status of 400 or more.
+    pub failed_responses: u64,
+    /// Bodies that ended early or were recorded only as a size placeholder.
+    pub incomplete: u64,
+    /// Successful inference responses, which should report usage.
+    pub usage_expected: u64,
+    /// Responses that reported usage. Fewer than `usage_expected` means the
+    /// token totals are a lower bound.
+    pub usage_reported: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    /// Responses with an estimated cost. Fewer than `usage_expected` means the
+    /// cost total is a lower bound.
+    pub priced: u64,
+    pub cost_usd_micros: u64,
+    pub last_event_ms: Option<i64>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

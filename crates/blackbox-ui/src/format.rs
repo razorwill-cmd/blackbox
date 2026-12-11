@@ -1,0 +1,95 @@
+//! Text formatting shared by every page. Pure functions, tested natively.
+#![cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+
+pub fn time(ms: i64) -> String {
+    let sec = ms.div_euclid(1000).rem_euclid(86400);
+    format!("{:02}:{:02}:{:02}", sec / 3600, sec / 60 % 60, sec % 60)
+}
+
+/// `YYYY-MM-DD HH:MM` in UTC, for times that may be days apart.
+pub fn date_time(ms: i64) -> String {
+    let days = ms.div_euclid(86_400_000);
+    let (year, month, day) = civil_from_days(days);
+    let sec = ms.div_euclid(1000).rem_euclid(86400);
+    format!(
+        "{year:04}-{month:02}-{day:02} {:02}:{:02}",
+        sec / 3600,
+        sec / 60 % 60
+    )
+}
+
+/// Days since 1970-01-01 to a proleptic Gregorian date (Howard Hinnant's algorithm).
+pub fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (yoe + era * 400 + i64::from(month <= 2), month, day)
+}
+
+/// A total built from `known` of `expected` values: "—" when nothing is
+/// known, "≥ x" when only part is, so unknown is never shown as zero.
+pub fn bounded(known: u64, expected: u64, value: String) -> String {
+    if known == 0 {
+        "—".into()
+    } else if known < expected {
+        format!("≥ {value}")
+    } else {
+        value
+    }
+}
+
+pub fn dollars(micros: u64) -> String {
+    let amount = format!("${}.{:06}", micros / 1_000_000, micros % 1_000_000);
+    let len = amount.trim_end_matches('0').len().max(amount.len() - 4);
+    amount[..len].to_owned()
+}
+
+pub fn count(value: u64) -> String {
+    let digits = value.to_string();
+    let mut result = String::new();
+    for (i, c) in digits.char_indices() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            result.push(',');
+        }
+        result.push(c);
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dates_and_times_are_utc() {
+        assert_eq!(time(0), "00:00:00");
+        assert_eq!(date_time(0), "1970-01-01 00:00");
+        // 2026-12-11 09:48:04 UTC
+        assert_eq!(date_time(1_796_982_484_000), "2026-12-11 09:48");
+        assert_eq!(date_time(951_782_400_000), "2000-02-29 00:00");
+        assert_eq!(date_time(-86_400_000), "1969-12-31 00:00");
+    }
+
+    #[test]
+    fn partial_totals_are_lower_bounds_and_unknown_is_not_zero() {
+        assert_eq!(bounded(0, 3, "0".into()), "—");
+        assert_eq!(bounded(2, 3, "10".into()), "≥ 10");
+        assert_eq!(bounded(3, 3, "10".into()), "10");
+        // A response may report usage without being expected to.
+        assert_eq!(bounded(4, 3, "10".into()), "10");
+    }
+
+    #[test]
+    fn money_and_counts() {
+        assert_eq!(dollars(34_800), "$0.0348");
+        assert_eq!(dollars(1_500_000), "$1.50");
+        assert_eq!(dollars(0), "$0.00");
+        assert_eq!(count(1_234_567), "1,234,567");
+        assert_eq!(count(12), "12");
+    }
+}

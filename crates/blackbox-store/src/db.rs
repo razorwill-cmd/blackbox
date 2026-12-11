@@ -1,11 +1,13 @@
 use std::{
+    collections::BTreeMap,
     path::{Path, PathBuf},
     time::Duration,
 };
 use tokio::sync::broadcast;
 
 use blackbox_core::{
-    Branch, Event, EventKind, HttpMetadata, Session, SnapshotManifest, SnapshotRecord, WsMessage,
+    Branch, Event, EventKind, HttpMetadata, Session, SessionStats, SnapshotManifest,
+    SnapshotRecord, WsMessage, expects_usage,
 };
 use sqlx::{
     Row, SqlitePool,
@@ -386,6 +388,99 @@ impl Store {
             event_id: id,
         });
         Ok(id)
+    }
+
+    /// Per-session totals. Only small fields are extracted in SQL, so no
+    /// request or response body leaves the database.
+    pub async fn session_stats(&self) -> Result<Vec<SessionStats>> {
+        let mut stats: BTreeMap<i64, SessionStats> = sqlx::query(
+            "SELECT s.id, (SELECT COUNT(*) FROM branches b WHERE b.session_id = s.id) AS branches
+             FROM sessions s ORDER BY s.id",
+        )
+        .try_map(|row: SqliteRow| {
+            let id: i64 = row.try_get("id")?;
+            let branches: i64 = row.try_get("branches")?;
+            Ok((
+                id,
+                SessionStats {
+                    session_id: id,
+                    branches: branches as u64,
+                    ..Default::default()
+                },
+            ))
+        })
+        .fetch_all(&self.pool)
+        .await?
+        .into_iter()
+        .collect();
+        let rows = sqlx::query(
+            "SELECT session_id, created_at_ms,
+                    json_extract(kind, '$.type') AS kind,
+                    json_extract(kind, '$.status') AS status,
+                    json_extract(kind, '$.usage.input_tokens') AS input_tokens,
+                    json_extract(kind, '$.usage.output_tokens') AS output_tokens,
+                    json_extract(kind, '$.usage.cost_usd_micros') AS cost,
+                    json_type(kind, '$.usage') = 'object' AS has_usage,
+                    json_type(kind, '$.body.omitted') IS NOT NULL AS omitted,
+                    json_extract(http, '$.method') AS method,
+                    json_extract(http, '$.path_and_query') AS path,
+                    json_extract(http, '$.complete') AS complete
+             FROM events ORDER BY id",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        for row in rows {
+            let session: i64 = row.try_get("session_id")?;
+            let Some(entry) = stats.get_mut(&session) else {
+                continue;
+            };
+            entry.events += 1;
+            let at: i64 = row.try_get("created_at_ms")?;
+            entry.last_event_ms = Some(entry.last_event_ms.map_or(at, |last| last.max(at)));
+            let complete: Option<i64> = row.try_get("complete")?;
+            let omitted: Option<i64> = row.try_get("omitted")?;
+            if complete == Some(0) || omitted == Some(1) {
+                entry.incomplete += 1;
+            }
+            let kind: Option<String> = row.try_get("kind")?;
+            match kind.as_deref() {
+                Some("request") => entry.requests += 1,
+                Some("snapshot") => entry.checkpoints += 1,
+                Some("response") => {
+                    entry.responses += 1;
+                    let status: Option<i64> = row.try_get("status")?;
+                    let status = status.and_then(|s| u16::try_from(s).ok()).unwrap_or(0);
+                    if status >= 400 {
+                        entry.failed_responses += 1;
+                    }
+                    let method: Option<String> = row.try_get("method")?;
+                    let path: Option<String> = row.try_get("path")?;
+                    if let (Some(method), Some(path)) = (method, path)
+                        && expects_usage(&method, &path, status)
+                    {
+                        entry.usage_expected += 1;
+                    }
+                    let has_usage: Option<i64> = row.try_get("has_usage")?;
+                    if has_usage == Some(1) {
+                        entry.usage_reported += 1;
+                        let count = |name: &str| -> sqlx::Result<u64> {
+                            Ok(row.try_get::<Option<i64>, _>(name)?.unwrap_or(0).max(0) as u64)
+                        };
+                        entry.input_tokens =
+                            entry.input_tokens.saturating_add(count("input_tokens")?);
+                        entry.output_tokens =
+                            entry.output_tokens.saturating_add(count("output_tokens")?);
+                        if let Some(cost) = row.try_get::<Option<i64>, _>("cost")? {
+                            entry.priced += 1;
+                            entry.cost_usd_micros =
+                                entry.cost_usd_micros.saturating_add(cost.max(0) as u64);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(stats.into_values().collect())
     }
 
     pub async fn events(&self, session_id: i64) -> Result<Vec<Event>> {

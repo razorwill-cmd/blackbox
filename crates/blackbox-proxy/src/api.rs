@@ -3,6 +3,7 @@
 //! its events collection captures a checkpoint of the recorder's project.
 //! GET /api/snapshots/{id}/diff accepts an optional base snapshot ID (?base=).
 //! POST /api/sessions/{id}/rewind/{event_id} restores that exact checkpoint.
+//! GET /api/stats/sessions returns per-session totals without any bodies.
 use axum::{
     Json, Router,
     extract::{Path, Query, Request, State},
@@ -11,7 +12,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use blackbox_core::{Branch, Event, Session, SnapshotDiff, SnapshotManifest};
+use blackbox_core::{Branch, Event, Session, SessionStats, SnapshotDiff, SnapshotManifest};
 use blackbox_store::Store;
 
 use crate::auth::ApiToken;
@@ -23,6 +24,7 @@ use serde_json::json;
 pub fn routes(store: Store, token: ApiToken) -> Router {
     let api = Router::new()
         .route("/api/sessions", get(sessions).post(create_session))
+        .route("/api/stats/sessions", get(session_stats))
         .route("/api/sessions/{id}/branches", get(branches))
         .route("/api/sessions/{id}/events", get(events).post(checkpoint))
         .route("/api/snapshots/{id}/diff", get(diff))
@@ -122,6 +124,10 @@ async fn sessions(State(store): State<Store>) -> Result<Json<Vec<Session>>, ApiE
     Ok(Json(store.sessions().await?))
 }
 
+async fn session_stats(State(store): State<Store>) -> Result<Json<Vec<SessionStats>>, ApiError> {
+    Ok(Json(store.session_stats().await?))
+}
+
 #[derive(Deserialize)]
 struct NewSession {
     name: String,
@@ -133,6 +139,9 @@ struct CreatedSession {
     branch: Branch,
 }
 
+/// Longest accepted session name, in characters.
+const MAX_SESSION_NAME: usize = 200;
+
 async fn create_session(
     State(store): State<Store>,
     Json(input): Json<NewSession>,
@@ -142,6 +151,12 @@ async fn create_session(
         return Err(ApiError::Client(
             StatusCode::BAD_REQUEST,
             "session name is empty",
+        ));
+    }
+    if name.chars().count() > MAX_SESSION_NAME {
+        return Err(ApiError::Client(
+            StatusCode::BAD_REQUEST,
+            "session name is longer than 200 characters",
         ));
     }
     let (session, branch) = store.create_session(name).await?;

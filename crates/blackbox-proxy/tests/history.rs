@@ -458,3 +458,159 @@ async fn history_and_live_feed_require_the_token() {
         .unwrap();
     assert_eq!(provider.status(), StatusCode::OK);
 }
+
+#[tokio::test]
+async fn session_stats_count_usage_failures_and_unknowns_without_bodies() {
+    use blackbox_core::{HttpMetadata, SessionStats, TokenUsage};
+    let app = App::new().await;
+    let (session, branch) = (app.session.id, app.branch.id);
+    let http = |method: &str, path: &str, complete: bool| HttpMetadata {
+        method: method.into(),
+        path_and_query: path.into(),
+        content_type: Some("application/json".into()),
+        content_encoding: None,
+        complete,
+    };
+    let request = |body| EventKind::Request {
+        provider: "anthropic".into(),
+        body,
+    };
+    let response = |status, body, usage| EventKind::Response {
+        request_id: 0,
+        status,
+        body,
+        usage,
+    };
+    let usage = |input, output, cost| {
+        Some(TokenUsage {
+            input_tokens: input,
+            output_tokens: output,
+            cost_usd_micros: cost,
+        })
+    };
+    let store = &app.store;
+    store
+        .log_http_event(
+            session,
+            branch,
+            request(json!({"secret":"body"})),
+            http("POST", "/v1/messages", true),
+        )
+        .await
+        .unwrap();
+    // Priced, unpriced, unreported, failed and non-inference responses.
+    for (status, path, usage, complete) in [
+        (200, "/v1/messages", usage(100, 20, Some(1500)), true),
+        (200, "/v1/messages?beta=true", usage(10, 5, None), true),
+        (200, "/v1/messages", None, false),
+        (529, "/v1/messages", None, true),
+        (200, "/v1/models", None, true),
+    ] {
+        store
+            .log_http_event(
+                session,
+                branch,
+                response(status, json!({}), usage),
+                http(
+                    if path == "/v1/models" { "GET" } else { "POST" },
+                    path,
+                    complete,
+                ),
+            )
+            .await
+            .unwrap();
+    }
+    store
+        .log_http_event(
+            session,
+            branch,
+            response(200, json!({"omitted":"too big","bytes":1}), None),
+            http("POST", "/v1/messages", true),
+        )
+        .await
+        .unwrap();
+    app.checkpoint().await;
+    let (empty, _) = store.create_session("empty").await.unwrap();
+
+    let anonymous = Client::new()
+        .get(format!("{}/api/stats/sessions", app.url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
+    let stats: Vec<SessionStats> = app.get("/api/stats/sessions").await;
+    assert_eq!(stats.len(), 2);
+    let first = &stats[0];
+    assert_eq!(first.session_id, session);
+    assert_eq!(
+        (
+            first.events,
+            first.requests,
+            first.responses,
+            first.checkpoints
+        ),
+        (8, 1, 6, 1)
+    );
+    assert_eq!(first.branches, 1);
+    assert_eq!(first.failed_responses, 1);
+    // The interrupted body and the size placeholder.
+    assert_eq!(first.incomplete, 2);
+    // Four successful POST /messages responses; the model listing and 529 are not billable.
+    assert_eq!(first.usage_expected, 4);
+    assert_eq!(
+        (
+            first.usage_reported,
+            first.input_tokens,
+            first.output_tokens
+        ),
+        (2, 110, 25)
+    );
+    assert_eq!((first.priced, first.cost_usd_micros), (1, 1500));
+    assert!(first.last_event_ms.is_some());
+    assert_eq!(
+        stats[1],
+        SessionStats {
+            session_id: empty.id,
+            branches: 1,
+            ..Default::default()
+        }
+    );
+    // No body content leaks into the totals.
+    let text = app
+        .client
+        .get(format!("{}/api/stats/sessions", app.url))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(!text.contains("secret"));
+}
+
+#[tokio::test]
+async fn session_names_are_required_and_bounded() {
+    let app = App::new().await;
+    let post = |name: String| {
+        app.client
+            .post(format!("{}/api/sessions", app.url))
+            .json(&json!({ "name": name }))
+            .send()
+    };
+    assert_eq!(
+        post("   ".into()).await.unwrap().status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        post("é".repeat(201)).await.unwrap().status(),
+        StatusCode::BAD_REQUEST
+    );
+    let created = post("é".repeat(200)).await.unwrap();
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let body: Value = created.json().await.unwrap();
+    assert_eq!(
+        body["session"]["name"].as_str().unwrap().chars().count(),
+        200
+    );
+    assert_eq!(body["branch"]["name"], "main");
+}

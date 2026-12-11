@@ -59,19 +59,7 @@ pub fn expects_usage(event: &Event) -> bool {
     let (EventKind::Response { status, .. }, Some(http)) = (&event.kind, &event.http) else {
         return false;
     };
-    let path = http.path_and_query.split('?').next().unwrap_or_default();
-    let path = path.trim_end_matches('/');
-    http.method == "POST"
-        && (200..300).contains(status)
-        && [
-            "/chat/completions",
-            "/responses",
-            "/messages",
-            "/completions",
-            "/completion",
-        ]
-        .iter()
-        .any(|suffix| path.ends_with(suffix))
+    blackbox_core::expects_usage(&http.method, &http.path_and_query, *status)
 }
 
 #[cfg(test)]

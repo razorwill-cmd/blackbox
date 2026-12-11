@@ -17,7 +17,7 @@ Open the `Dashboard:` link that `blackbox start` prints. It signs the browser in
 
 ### Blackbox Studio
 
-The dashboard, Blackbox Studio, has a sidebar, a toolbar with session and branch pickers, the live connection state and a quick Checkpoint button, and a status bar. **Overview** shows the session's totals and recent activity. **Timeline** holds the branch timeline, event inspector, file diff and rewind. Pages have their own addresses (`#/overview`, `#/timeline`), so reloads and the back button keep your place. Dark, light, OLED black and follow-the-system themes are available. The sidebar collapses, and on narrow screens it becomes a drawer. Your theme, sidebar state and last page are saved in the browser's local storage; nothing recorded and no token is stored there. "Signed out" in the toolbar means this browser has no valid sign-in for the recorder; open the printed `Dashboard:` link again. The roadmap is in [docs/studio-milestones.md](docs/studio-milestones.md).
+The dashboard, Blackbox Studio, has a sidebar, a toolbar with session and branch pickers, the live connection state and a quick Checkpoint button, and a status bar. **Overview** shows the session's totals, charts of activity, reported tokens, estimated cost, providers and models, and recent activity; **Customize** hides cards and charts. **Sessions** lists every session with sortable totals and creates new ones. **Timeline** has a zoomable branch graph or a list, filters by kind, text, provider, status, snapshot and time, and steps with the arrow keys; its inspector shows the request, response, whole record as a JSON tree, usage and metadata, and the file panel compares any two checkpoints in unified or side-by-side form. Totals built from partial data are marked `≥`, and unknown values show `—`, never zero. Pages have their own addresses (`#/overview`, `#/sessions`, `#/timeline`), so reloads and the back button keep your place. Dark, light, OLED black and follow-the-system themes are available. The sidebar collapses, and on narrow screens it becomes a drawer. Your theme, sidebar state and last page are saved in the browser's local storage; nothing recorded and no token is stored there. "Signed out" in the toolbar means this browser has no valid sign-in for the recorder; open the printed `Dashboard:` link again. The roadmap is in [docs/studio-milestones.md](docs/studio-milestones.md).
 
 If `dist/` is missing, the CLI build script runs `trunk build --release --locked` itself, so a fresh checkout also builds with plain Cargo. Trunk and the `wasm32-unknown-unknown` target must be installed. Set `BLACKBOX_TRUNK` to use a Trunk binary that is not on `PATH`. To install from the repository:
 
@@ -95,7 +95,8 @@ Providers do not report cost, so the dashboard shows an estimate. For each Anthr
 
 | Method | Path | Result |
 | --- | --- | --- |
-| GET / POST | `/api/sessions` | List sessions, or create one with `{"name":"experiment"}` |
+| GET / POST | `/api/sessions` | List sessions, or create one with `{"name":"experiment"}` (1 to 200 characters) |
+| GET | `/api/stats/sessions` | Per-session totals: events by kind, branches, failed and incomplete responses, and reported tokens and estimated cost with the counts needed to tell partial totals (`usage_expected`, `usage_reported`, `priced`). No bodies |
 | GET | `/api/sessions/{id}/branches` | Branches in the session |
 | GET / POST | `/api/sessions/{id}/events` | List events, or capture a manual checkpoint with `{"branch_id":1}` |
 | GET | `/api/snapshots/{id}/diff` | Historical file diffs. Use `?base={snapshot_id}` for an explicit baseline or `?base=` for an empty tree |

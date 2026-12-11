@@ -1,10 +1,12 @@
 //! One module per sidebar destination.
 mod about;
 mod overview;
+mod sessions;
 mod timeline;
 
 pub use about::About;
 pub use overview::Overview;
+pub use sessions::Sessions;
 pub use timeline::TimelinePage;
 
 use leptos::prelude::*;

@@ -54,6 +54,8 @@ pub struct Prefs {
     pub theme: Theme,
     pub sidebar_collapsed: bool,
     pub page: Page,
+    /// Overview cards and charts the user hid, by ID.
+    pub hidden: Vec<String>,
 }
 
 impl Default for Prefs {
@@ -62,6 +64,7 @@ impl Default for Prefs {
             theme: Theme::Dark,
             sidebar_collapsed: false,
             page: Page::Overview,
+            hidden: Vec::new(),
         }
     }
 }
@@ -92,6 +95,7 @@ mod browser {
         pub theme: RwSignal<Theme>,
         pub sidebar_collapsed: RwSignal<bool>,
         pub page: RwSignal<Page>,
+        pub hidden: RwSignal<Vec<String>>,
     }
 
     fn storage() -> Option<web_sys::Storage> {
@@ -106,12 +110,14 @@ mod browser {
                 theme: RwSignal::new(prefs.theme),
                 sidebar_collapsed: RwSignal::new(prefs.sidebar_collapsed),
                 page: RwSignal::new(prefs.page),
+                hidden: RwSignal::new(prefs.hidden),
             };
             Effect::new(move |_| {
                 let prefs = Prefs {
                     theme: this.theme.get(),
                     sidebar_collapsed: this.sidebar_collapsed.get(),
                     page: this.page.get(),
+                    hidden: this.hidden.get(),
                 };
                 // Private browsing may refuse storage; the dashboard still works.
                 if let Some(storage) = storage() {
@@ -139,6 +145,7 @@ mod tests {
             theme: Theme::Oled,
             sidebar_collapsed: true,
             page: Page::Timeline,
+            hidden: vec!["cost".into()],
         };
         assert_eq!(Prefs::parse(Some(&prefs.encode())), prefs);
         for damaged in [None, Some(""), Some("not json"), Some("[1,2]")] {

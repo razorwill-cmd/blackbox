@@ -18,28 +18,7 @@ pub fn event_type(event: &Event) -> &'static str {
     }
 }
 
-pub fn time(ms: i64) -> String {
-    let sec = ms.div_euclid(1000).rem_euclid(86400);
-    format!("{:02}:{:02}:{:02}", sec / 3600, sec / 60 % 60, sec % 60)
-}
-
-pub fn dollars(micros: u64) -> String {
-    let amount = format!("${}.{:06}", micros / 1_000_000, micros % 1_000_000);
-    let len = amount.trim_end_matches('0').len().max(amount.len() - 4);
-    amount[..len].to_owned()
-}
-
-pub fn count(value: u64) -> String {
-    let digits = value.to_string();
-    let mut result = String::new();
-    for (i, c) in digits.char_indices() {
-        if i > 0 && (digits.len() - i).is_multiple_of(3) {
-            result.push(',');
-        }
-        result.push(c);
-    }
-    result
-}
+pub use crate::format::{bounded, count, date_time, dollars, time};
 
 // Small, single-stroke interface symbols share the same 24-unit view box.
 #[component]
@@ -66,6 +45,22 @@ pub fn Icon(name: &'static str) -> impl IntoView {
         "sidebar" => "M4 4h16v16H4Z M9 4v16",
         "theme" => "M12 21a9 9 0 1 0 0-18Z M12 3a9 9 0 0 1 0 18",
         "external" => "M14 4h6v6 M20 4l-9 9 M18 14v6H4V6h6",
+        "sessions" => "M4 5h16v4H4Z M4 11h16v4H4Z M4 17h10",
+        "search" => "M10.5 17a6.5 6.5 0 1 0 0-13 6.5 6.5 0 0 0 0 13Z M15.5 15.5 20 20",
+        "refresh" => "M20 11a8 8 0 1 0-2.3 5.7 M20 4v7h-7",
+        "sort" => "M8 4v16 M4 8l4-4 4 4 M16 20V4 M12 16l4 4 4-4",
+        "list" => "M8 6h12 M8 12h12 M8 18h12 M4 6h.01 M4 12h.01 M4 18h.01",
+        "copy" => "M8 8h12v12H8Z M4 16V4h12",
+        "expand" => "M4 9V4h5 M20 9V4h-5 M4 15v5h5 M20 15v5h-5",
+        "zoom-in" => {
+            "M10.5 17a6.5 6.5 0 1 0 0-13 6.5 6.5 0 0 0 0 13Z M15.5 15.5 20 20 M8 10.5h5 M10.5 8v5"
+        }
+        "zoom-out" => "M10.5 17a6.5 6.5 0 1 0 0-13 6.5 6.5 0 0 0 0 13Z M15.5 15.5 20 20 M8 10.5h5",
+        "fit" => "M4 12h16 M8 8l-4 4 4 4 M16 8l4 4-4 4",
+        "last" => "m6 5 7 7-7 7 M17 5v14",
+        "chevron" => "m9 6 6 6-6 6",
+        "file" => "M6 3h9l4 4v14H6Z M14 3v5h5",
+        "chart" => "M4 20V4 M4 20h16 M8 16v-5 M12 16V8 M16 16v-3",
         _ => "M12 5v14 M5 12h14",
     };
     view! {<svg class="icon" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d=path/></svg>}
@@ -137,4 +132,47 @@ pub fn Capture(recorder: Recorder) -> impl IntoView {
     };
     view! {<div class="capture-control"><button class="action" disabled=move || busy.get() || target().is_none() on:click=capture><Icon name="plus"/>{move || if busy.get() {"Capturing…"}else{"Checkpoint"}}</button>
     {move || error.get().map(|msg|view!{<small role="alert">{msg}</small>})}</div>}
+}
+
+/// Copy text to the clipboard. The text is what is stored, never a
+/// reconstruction of anything masked.
+pub async fn copy_text(text: String) -> Result<(), String> {
+    let clipboard = web_sys::window()
+        .ok_or("no window")?
+        .navigator()
+        .clipboard();
+    wasm_bindgen_futures::JsFuture::from(clipboard.write_text(&text))
+        .await
+        .map(|_| ())
+        .map_err(|_| "The browser refused clipboard access.".into())
+}
+
+/// A button that copies `text()` and briefly confirms it.
+#[component]
+pub fn CopyButton(#[prop(into)] label: String, text: Callback<(), String>) -> impl IntoView {
+    let state = RwSignal::new(None::<Result<(), String>>);
+    let click = move |_| {
+        let value = text.run(());
+        leptos::task::spawn_local(async move {
+            state.set(Some(copy_text(value).await));
+            gloo_timers::future::TimeoutFuture::new(1600).await;
+            state.set(None);
+        });
+    };
+    let title = label.clone();
+    view! {
+        <button class="button ghost copy" on:click=click title=title>
+            <Icon name="copy"/>
+            {move || match state.get() {
+                Some(Ok(())) => "Copied".to_owned(),
+                Some(Err(_)) => "Copy failed".to_owned(),
+                None => label.clone(),
+            }}
+        </button>
+        <span class="sr-only" role="status">{move || match state.get() {
+            Some(Ok(())) => "Copied to the clipboard".to_owned(),
+            Some(Err(e)) => e,
+            None => String::new(),
+        }}</span>
+    }
 }

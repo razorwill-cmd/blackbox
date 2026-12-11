@@ -7,6 +7,7 @@
 #[serde(rename_all = "lowercase")]
 pub enum Page {
     Overview,
+    Sessions,
     Timeline,
     About,
 }
@@ -21,7 +22,7 @@ pub struct Section {
 pub const NAVIGATION: &[Section] = &[
     Section {
         title: "Workspace",
-        pages: &[Page::Overview, Page::Timeline],
+        pages: &[Page::Overview, Page::Sessions, Page::Timeline],
     },
     Section {
         title: "Help",
@@ -33,6 +34,7 @@ impl Page {
     pub const fn slug(self) -> &'static str {
         match self {
             Self::Overview => "overview",
+            Self::Sessions => "sessions",
             Self::Timeline => "timeline",
             Self::About => "about",
         }
@@ -41,6 +43,7 @@ impl Page {
     pub const fn title(self) -> &'static str {
         match self {
             Self::Overview => "Overview",
+            Self::Sessions => "Sessions",
             Self::Timeline => "Timeline",
             Self::About => "About Blackbox",
         }
@@ -50,6 +53,7 @@ impl Page {
     pub const fn icon(self) -> &'static str {
         match self {
             Self::Overview => "grid",
+            Self::Sessions => "sessions",
             Self::Timeline => "branch",
             Self::About => "info",
         }

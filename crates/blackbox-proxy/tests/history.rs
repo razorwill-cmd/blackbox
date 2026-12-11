@@ -1141,3 +1141,71 @@ async fn privacy_status_reports_masking_and_exclusions() {
         .unwrap();
     assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
 }
+
+#[tokio::test]
+async fn runs_are_listed_newest_first_behind_the_token() {
+    use blackbox_core::{Capability, CapabilityState, RecorderMode, RunCapabilities, RunRecord};
+    let app = App::new().await;
+    let unknown = Capability {
+        state: CapabilityState::Unavailable,
+        detail: "not observed".into(),
+    };
+    let capabilities = RunCapabilities {
+        provider_traffic: unknown.clone(),
+        tool_lifecycle: unknown.clone(),
+        terminal_output: unknown.clone(),
+        workspace_observation: unknown.clone(),
+        recovery_checkpoints: unknown,
+    };
+    let mut ids = Vec::new();
+    for uid in ["one", "two", "three"] {
+        let run = app
+            .store
+            .insert_run(blackbox_store::NewRun {
+                uid,
+                session_id: app.session.id,
+                recorder: RecorderMode::Owned,
+                adapter: "generic",
+                program: "agent",
+                argument_count: 0,
+                capabilities: &capabilities,
+                checkpoint_event_id: None,
+            })
+            .await
+            .unwrap();
+        ids.push(run.id);
+    }
+    let listed: Vec<RunRecord> = app.get("/api/runs").await;
+    assert_eq!(
+        listed.iter().map(|r| r.id).collect::<Vec<_>>(),
+        [ids[2], ids[1], ids[0]]
+    );
+    assert_eq!(listed[0].capabilities, capabilities);
+    assert_eq!(listed[0].ended_at_ms, None);
+    let older: Vec<RunRecord> = app
+        .get(&format!("/api/runs?limit=1&before={}", ids[2]))
+        .await;
+    assert_eq!(older.len(), 1);
+    assert_eq!(older[0].uid, "two");
+    let one: RunRecord = app.get(&format!("/api/runs/{}", ids[0])).await;
+    assert_eq!(one.uid, "one");
+
+    let status = |path: &str| {
+        let url = format!("{}{path}", app.url);
+        let client = &app.client;
+        async move { client.get(url).send().await.unwrap().status() }
+    };
+    assert_eq!(status("/api/runs/999").await, StatusCode::NOT_FOUND);
+    assert_eq!(status("/api/runs?limit=0").await, StatusCode::BAD_REQUEST);
+    assert_eq!(status("/api/runs?limit=501").await, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        status("/api/runs?arguments=1").await,
+        StatusCode::BAD_REQUEST
+    );
+    let anonymous = Client::new()
+        .get(format!("{}/api/runs", app.url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
+}

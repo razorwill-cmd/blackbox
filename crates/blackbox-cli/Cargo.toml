@@ -13,7 +13,7 @@ blackbox-core.workspace = true
 tracing-subscriber.workspace = true
 clap.workspace = true
 blackbox-mcp = { path = "../blackbox-mcp" }
-tokio = { workspace = true, features = ["signal", "net"] }
+tokio = { workspace = true, features = ["signal", "net", "process"] }
 axum.workspace = true
 blackbox-proxy.workspace = true
 blackbox-store.workspace = true
@@ -21,6 +21,12 @@ tracing.workspace = true
 rust-embed.workspace = true
 serde.workspace = true
 toml.workspace = true
+reqwest.workspace = true
+getrandom.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [[bin]]
 name = "blackbox"
@@ -29,4 +35,4 @@ path = "src/main.rs"
 [dev-dependencies]
 serde_json.workspace = true
 tempfile.workspace = true
-tokio = { workspace = true, features = ["process", "io-util", "time"] }
+tokio = { workspace = true, features = ["process", "io-util", "time", "rt-multi-thread", "macros"] }

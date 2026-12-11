@@ -111,6 +111,8 @@ Providers do not report cost, so the dashboard shows an estimate. For each Anthr
 | GET | `/api/snapshots` | Recorded captures, newest first, with their labels (`checkpoint`, `pre_rewind_safety`). `?limit=` from 1 to 1000, default 200; `?before=` a capture `id` to page back; `?label=` to list one kind |
 | GET | `/api/snapshots/{id}/restore-preview` | What a full restore of the snapshot would change now: `changes` (each path `added`, `modified` or `deleted`), `protected` paths it leaves alone because exclusions cover them now or covered them when the snapshot was taken, the `unchanged` count, and a `workspace` fingerprint of the files it compared against. Reads the workspace without writing anything |
 | POST | `/api/snapshots/{id}/restore` | Restore any recorded snapshot, such as a safety snapshot to undo a rewind. Returns the new safety snapshot ID. With `?workspace=` set to a preview's fingerprint, the restore is refused with `409`, changing nothing, if any file, link, folder or exclusion rule changed since that preview. Studio always sends it |
+| GET | `/api/runs` | Agents launched with `blackbox run`, newest first, with their capability reports and outcomes. `?limit=` from 1 to 500, default 50; `?before=` a run `id` to page back |
+| GET | `/api/runs/{id}` | One run |
 | GET | `/api/storage` | Database and stored-content sizes, object, snapshot, capture and safety-capture counts, the snapshots timeline events use, and the oldest capture time |
 | GET | `/api/gc` | Preview garbage collection: what would be removed and freed. `?prune_older_than_days=` (1 to 36500) also counts old unreferenced captures |
 | POST | `/api/gc` | Run it, with `{"confirm":true}` and optionally `"prune_older_than_days"`. Without `confirm` nothing is deleted |
@@ -132,6 +134,38 @@ curl -H "Authorization: Bearer $(cat .blackbox/api-token)" http://127.0.0.1:8787
 ```
 
 The printed `Dashboard:` link opens `/auth?token=…`, which sets an `HttpOnly`, `SameSite=Strict` cookie for that port and redirects to the dashboard. Treat the link like a password: if you redirect `blackbox start` output into a file inside the project, checkpoints will record the link. To revoke access, stop the server, delete `.blackbox/api-token`, and start again. The server also binds only to loopback and rejects cross-origin browser requests. The token does not protect against code running as your user, which can read the token file.
+
+## Launch an agent with `blackbox run`
+
+`blackbox run` starts an agent with a recorder in front of it, so you don't have to start the recorder and set up the agent separately:
+
+```sh
+blackbox run -- claude
+blackbox run --agent generic -- my-agent --custom-flag
+blackbox run --attach 8787 -- claude   # use the recorder `blackbox start` is already running
+```
+
+Everything after `--` is the program and its arguments, passed exactly as given and never through a shell. The agent runs in the project directory with your terminal, so interactive agents behave as they do without Blackbox. Before launch, Blackbox:
+
+1. Starts a recorder on a free port, in a new session named after the program. With `--attach <port>`, it uses a running recorder instead, but only one that accepts this project's API token and reports this project's directory. It never attaches to a port on trust.
+2. Takes a checkpoint, labelled `run_start`. If the checkpoint fails, the agent is not started.
+3. Records the run and prints what it will record, to stderr.
+
+While the agent runs, Ctrl+C reaches it from the terminal, and Blackbox ignores it rather than send a second one. `SIGTERM` and `SIGHUP` sent to Blackbox are passed on to the agent. When the agent exits, Blackbox records the outcome, stops the recorder it started, and exits with the agent's code: 128 plus the signal number if a signal ended it, 127 if the program was not found, 126 if it could not be started otherwise. Logs go to `.blackbox/run.log`, so they don't draw over the agent's screen.
+
+What each run records depends on the adapter. The adapter is `claude` for a program named `claude` and `generic` otherwise, or set it with `--agent`:
+
+| Layer | `claude` | `generic` |
+| --- | --- | --- |
+| Provider traffic | Configured: `ANTHROPIC_BASE_URL` is set for the agent's process only. Not configured if `ANTHROPIC_BASE_URL` already names another endpoint, or if `CLAUDE_CODE_USE_BEDROCK`, `_VERTEX` or `_FOUNDRY` is set; Blackbox never reroutes a provider you chose. | Not configured: the agent's settings are left alone. Point it at the printed recorder address to record it. |
+| Tool lifecycle | Inferred from tool calls in the recorded model traffic. Blackbox does not see tools run. | Unavailable |
+| Terminal output | Not recorded | Not recorded |
+| Workspace changes | No file watcher yet; changes show when checkpoints are compared | Same |
+| Recovery checkpoints | Automatic: before launch, and before each model request that offers tools | One before launch; more from Studio or MCP |
+
+The report is stored with the run. `blackbox runs` lists runs (`--json` for the full records), and `GET /api/runs` serves them. A run's arguments are counted but never stored, since they can contain credentials. A run with no recorded end was interrupted before Blackbox saw the agent exit. When attached, the session is shared, so it can mix in traffic from other clients of that recorder.
+
+Not yet supported: recording terminal output, agent hooks, watching files, Windows console handling beyond waiting for the agent, and adapters for agents other than Claude Code.
 
 ## Use with Claude Code
 

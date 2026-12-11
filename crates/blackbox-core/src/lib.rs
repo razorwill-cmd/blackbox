@@ -478,6 +478,87 @@ pub struct RecorderStatus {
     pub omitted_for_quota: u64,
 }
 
+/// Whether `blackbox run` started its own recorder or used one already running.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecorderMode {
+    Owned,
+    Attached,
+}
+
+/// How much of one recording layer a run gets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CapabilityState {
+    /// Set up for this run.
+    Configured,
+    /// Not set up; the detail says why or what to do.
+    NotConfigured,
+    /// Reconstructed from other evidence, such as tool calls in model responses.
+    Inferred,
+    /// Taken without anyone asking.
+    Automatic,
+    /// Available when asked for, from Studio or MCP.
+    Manual,
+    /// Deliberately off.
+    Disabled,
+    /// Not something this adapter or build can observe.
+    Unavailable,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Capability {
+    pub state: CapabilityState,
+    pub detail: String,
+}
+
+/// What a run records, decided before launch and stored with it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunCapabilities {
+    pub provider_traffic: Capability,
+    pub tool_lifecycle: Capability,
+    pub terminal_output: Capability,
+    pub workspace_observation: Capability,
+    pub recovery_checkpoints: Capability,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunOutcome {
+    /// The agent exited on its own; `exit_code` is its status.
+    Exited,
+    /// The agent was ended by a signal; `signal` is its number.
+    Signaled,
+    /// The program could not be started.
+    FailedToStart,
+}
+
+/// One agent launched with `blackbox run`. Arguments are counted, never
+/// stored: they can carry credentials.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunRecord {
+    pub id: i64,
+    /// Random logical run identity, 32 hex characters.
+    pub uid: String,
+    /// The recording session; shared with other clients when attached.
+    pub session_id: Option<i64>,
+    pub recorder: RecorderMode,
+    pub adapter: String,
+    /// The executable's file name, without its directory.
+    pub program: String,
+    pub argument_count: u32,
+    pub capabilities: RunCapabilities,
+    /// The checkpoint taken just before launch.
+    pub checkpoint_event_id: Option<i64>,
+    pub pid: Option<u32>,
+    pub started_at_ms: i64,
+    /// `None` while running, or if Blackbox stopped before the agent did.
+    pub ended_at_ms: Option<i64>,
+    pub outcome: Option<RunOutcome>,
+    pub exit_code: Option<i32>,
+    pub signal: Option<i32>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

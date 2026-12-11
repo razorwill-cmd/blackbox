@@ -294,3 +294,59 @@ async fn checkpoint_receipt_and_event_commit_together() -> Result<()> {
     assert_eq!(store.events(session.id).await?, [event]);
     Ok(())
 }
+
+#[tokio::test]
+async fn runs_keep_their_first_end_and_page_newest_first() -> Result<()> {
+    use blackbox_core::{Capability, CapabilityState, RecorderMode, RunCapabilities, RunOutcome};
+    let project = tempdir()?;
+    let db = Store::open(project.path()).await?;
+    let (session, branch) = db.create_session("Run").await?;
+    let (_, checkpoint) = db.checkpoint(session.id, branch.id, "run_start").await?;
+    let off = Capability {
+        state: CapabilityState::Disabled,
+        detail: "off".into(),
+    };
+    let capabilities = RunCapabilities {
+        provider_traffic: Capability {
+            state: CapabilityState::Configured,
+            detail: "set".into(),
+        },
+        tool_lifecycle: off.clone(),
+        terminal_output: off.clone(),
+        workspace_observation: off.clone(),
+        recovery_checkpoints: off,
+    };
+    let new = |uid| crate::NewRun {
+        uid,
+        session_id: session.id,
+        recorder: RecorderMode::Owned,
+        adapter: "generic",
+        program: "agent",
+        argument_count: 2,
+        capabilities: &capabilities,
+        checkpoint_event_id: Some(checkpoint.id),
+    };
+    let first = db.insert_run(new("a")).await?;
+    assert_eq!(first.ended_at_ms, None);
+    assert_eq!(first.capabilities, capabilities);
+    assert!(db.insert_run(new("a")).await.is_err(), "run IDs are unique");
+    db.set_run_pid(first.id, 42).await?;
+    let ended = db
+        .finish_run(first.id, RunOutcome::Exited, Some(3), None)
+        .await?;
+    assert_eq!(ended.pid, Some(42));
+    assert_eq!(ended.outcome, Some(RunOutcome::Exited));
+    assert_eq!(ended.exit_code, Some(3));
+    assert!(ended.ended_at_ms.is_some());
+    let again = db
+        .finish_run(first.id, RunOutcome::Signaled, None, Some(9))
+        .await?;
+    assert_eq!(again, ended, "a later end does not overwrite the first");
+
+    let second = db.insert_run(new("b")).await?;
+    let ids = |runs: Vec<blackbox_core::RunRecord>| runs.iter().map(|r| r.id).collect::<Vec<_>>();
+    assert_eq!(ids(db.runs_page(None, 10).await?), [second.id, first.id]);
+    assert_eq!(ids(db.runs_page(Some(second.id), 10).await?), [first.id]);
+    assert_eq!(ids(db.runs_page(None, 1).await?), [second.id]);
+    Ok(())
+}

@@ -6,9 +6,9 @@ use std::{
 use tokio::sync::broadcast;
 
 use blackbox_core::{
-    Branch, Event, EventKind, HttpMetadata, PRE_REWIND_SAFETY, Session, SessionStats,
-    SnapshotManifest, SnapshotRecord, StorageStats, UsageBucket, UsageGroup, UsageStats,
-    UsageTotals, WsMessage, bucket_size, expects_usage,
+    Branch, Event, EventKind, HttpMetadata, PRE_REWIND_SAFETY, RecorderMode, RunCapabilities,
+    RunOutcome, RunRecord, Session, SessionStats, SnapshotManifest, SnapshotRecord, StorageStats,
+    UsageBucket, UsageGroup, UsageStats, UsageTotals, WsMessage, bucket_size, expects_usage,
 };
 use sqlx::{
     Row, SqlitePool,
@@ -858,6 +858,128 @@ async fn insert_capture(
             .fetch_one(&mut *conn)
             .await?;
     Ok(record)
+}
+
+/// What `blackbox run` knows before it launches the agent.
+#[derive(Clone, Debug)]
+pub struct NewRun<'a> {
+    pub uid: &'a str,
+    pub session_id: i64,
+    pub recorder: RecorderMode,
+    pub adapter: &'a str,
+    pub program: &'a str,
+    pub argument_count: u32,
+    pub capabilities: &'a RunCapabilities,
+    pub checkpoint_event_id: Option<i64>,
+}
+
+impl Store {
+    pub async fn insert_run(&self, run: NewRun<'_>) -> Result<RunRecord> {
+        let recorder = match run.recorder {
+            RecorderMode::Owned => "owned",
+            RecorderMode::Attached => "attached",
+        };
+        Ok(sqlx::query(
+            "INSERT INTO runs(uid, session_id, recorder, adapter, program, argument_count, \
+             capabilities, checkpoint_event_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING *",
+        )
+        .bind(run.uid)
+        .bind(run.session_id)
+        .bind(recorder)
+        .bind(run.adapter)
+        .bind(run.program)
+        .bind(run.argument_count)
+        .bind(Json(run.capabilities))
+        .bind(run.checkpoint_event_id)
+        .try_map(run_row)
+        .fetch_one(&self.pool)
+        .await?)
+    }
+
+    pub async fn set_run_pid(&self, id: i64, pid: u32) -> Result<()> {
+        sqlx::query("UPDATE runs SET pid = ? WHERE id = ?")
+            .bind(pid)
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Record how the run ended. Only the first end is kept.
+    pub async fn finish_run(
+        &self,
+        id: i64,
+        outcome: RunOutcome,
+        exit_code: Option<i32>,
+        signal: Option<i32>,
+    ) -> Result<RunRecord> {
+        let outcome = match outcome {
+            RunOutcome::Exited => "exited",
+            RunOutcome::Signaled => "signaled",
+            RunOutcome::FailedToStart => "failed_to_start",
+        };
+        sqlx::query(
+            "UPDATE runs SET ended_at_ms = CAST(unixepoch('subsec') * 1000 AS INTEGER), \
+             outcome = ?, exit_code = ?, signal = ? WHERE id = ? AND ended_at_ms IS NULL",
+        )
+        .bind(outcome)
+        .bind(exit_code)
+        .bind(signal)
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        self.run(id).await
+    }
+
+    pub async fn run(&self, id: i64) -> Result<RunRecord> {
+        Ok(sqlx::query("SELECT * FROM runs WHERE id = ?")
+            .bind(id)
+            .try_map(run_row)
+            .fetch_one(&self.pool)
+            .await?)
+    }
+
+    /// Runs newest first, `limit` at a time, starting below `before`.
+    pub async fn runs_page(&self, before: Option<i64>, limit: u32) -> Result<Vec<RunRecord>> {
+        Ok(sqlx::query(
+            "SELECT * FROM runs WHERE (?1 IS NULL OR id < ?1) ORDER BY id DESC LIMIT ?2",
+        )
+        .bind(before)
+        .bind(limit)
+        .try_map(run_row)
+        .fetch_all(&self.pool)
+        .await?)
+    }
+}
+
+fn run_row(row: SqliteRow) -> sqlx::Result<RunRecord> {
+    let recorder = match row.try_get::<&str, _>("recorder")? {
+        "attached" => RecorderMode::Attached,
+        _ => RecorderMode::Owned,
+    };
+    let outcome = match row.try_get::<Option<&str>, _>("outcome")? {
+        Some("exited") => Some(RunOutcome::Exited),
+        Some("signaled") => Some(RunOutcome::Signaled),
+        Some("failed_to_start") => Some(RunOutcome::FailedToStart),
+        _ => None,
+    };
+    Ok(RunRecord {
+        id: row.try_get("id")?,
+        uid: row.try_get("uid")?,
+        session_id: row.try_get("session_id")?,
+        recorder,
+        adapter: row.try_get("adapter")?,
+        program: row.try_get("program")?,
+        argument_count: row.try_get("argument_count")?,
+        capabilities: row.try_get::<Json<RunCapabilities>, _>("capabilities")?.0,
+        checkpoint_event_id: row.try_get("checkpoint_event_id")?,
+        pid: row.try_get("pid")?,
+        started_at_ms: row.try_get("started_at_ms")?,
+        ended_at_ms: row.try_get("ended_at_ms")?,
+        outcome,
+        exit_code: row.try_get("exit_code")?,
+        signal: row.try_get("signal")?,
+    })
 }
 
 fn session_row(row: SqliteRow) -> sqlx::Result<Session> {

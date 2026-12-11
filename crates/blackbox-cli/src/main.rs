@@ -1,6 +1,8 @@
 mod assets;
 mod config;
 mod config_api;
+mod recorder;
+mod run;
 
 use std::path::PathBuf;
 
@@ -62,6 +64,44 @@ enum Command {
         #[arg(long)]
         redact: bool,
     },
+    /// Launch a coding agent with a recorder in front of it.
+    ///
+    /// Takes a checkpoint, starts a recorder on a free port (or uses one
+    /// already serving this project with --attach), then runs the program in
+    /// the project directory with your terminal. Prints what this run records
+    /// to stderr, and exits with the program's exit code. The program and its
+    /// arguments are passed as given, never through a shell; arguments are not
+    /// stored. Logs go to .blackbox/run.log.
+    #[command(arg_required_else_help = true)]
+    Run {
+        #[arg(long, default_value = ".")]
+        project: PathBuf,
+        /// What to set up for the agent [default: claude for a program named
+        /// claude, otherwise generic]
+        #[arg(long, value_enum)]
+        agent: Option<run::Agent>,
+        /// Record through the recorder already listening on this port. It
+        /// must accept this project's API token and record this project.
+        #[arg(long, value_name = "PORT", conflicts_with = "port")]
+        attach: Option<u16>,
+        /// Port for the run's own recorder [default: any free port]
+        #[arg(long)]
+        port: Option<u16>,
+        /// The program and its arguments, after --
+        #[arg(last = true, required = true, value_name = "PROGRAM")]
+        command: Vec<std::ffi::OsString>,
+    },
+    /// List agents launched with `blackbox run`, newest first.
+    Runs {
+        #[arg(long, default_value = ".")]
+        project: PathBuf,
+        /// How many to list
+        #[arg(long, default_value_t = 20)]
+        limit: u32,
+        /// Print JSON instead of a table
+        #[arg(long)]
+        json: bool,
+    },
     /// Print the settings `blackbox start` would use, as a config file.
     Config {
         #[arg(long, default_value = ".")]
@@ -101,11 +141,70 @@ enum Command {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    let command = Cli::parse().command;
+    if let Command::Run {
+        project,
+        agent,
+        attach,
+        port,
+        command,
+    } = command
+    {
+        let code = run::run(run::RunArgs {
+            project,
+            agent,
+            attach,
+            port,
+            command,
+        })
+        .await?;
+        std::process::exit(code);
+    }
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .with_ansi(false)
         .init();
-    match Cli::parse().command {
+    match command {
+        Command::Run { .. } => unreachable!("handled above"),
+        Command::Runs {
+            project,
+            limit,
+            json,
+        } => {
+            let store = blackbox_store::Store::open_existing(&project)
+                .await
+                .with_context(|| format!("opening the recording in {}", project.display()))?;
+            let runs = store.runs_page(None, limit.clamp(1, 500)).await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&runs)?);
+            } else if runs.is_empty() {
+                println!("No runs yet. Start one with: blackbox run -- <program>");
+            } else {
+                for run in runs {
+                    let ended = match (run.outcome, run.exit_code, run.signal) {
+                        (Some(blackbox_core::RunOutcome::Exited), Some(code), _) => {
+                            format!("exited {code}")
+                        }
+                        (Some(blackbox_core::RunOutcome::Signaled), _, Some(signal)) => {
+                            format!("signal {signal}")
+                        }
+                        (Some(blackbox_core::RunOutcome::FailedToStart), _, _) => {
+                            "failed to start".into()
+                        }
+                        _ => "running or interrupted".into(),
+                    };
+                    let took = run
+                        .ended_at_ms
+                        .map(|end| format!("{:.1}s", (end - run.started_at_ms) as f64 / 1000.0))
+                        .unwrap_or_else(|| "—".into());
+                    let session = run.session_id.map_or("—".into(), |id| format!("#{id}"));
+                    println!(
+                        "#{:<5} {:<10} {:<16} {:<24} {:>8}  session {session}  {}",
+                        run.id, run.adapter, run.program, ended, took, run.uid
+                    );
+                }
+            }
+        }
         Command::Config { project } => {
             let settings = config::resolve(config::load(&project)?, config::Flags::default())?;
             print!("{}", config::render(&settings)?);
@@ -132,56 +231,11 @@ async fn main() -> Result<()> {
             };
             let settings = config::resolve(config::load(&project)?, flags.clone())?;
             let port = settings.port;
-            let proxy = blackbox_proxy::RecordingProxy::new(blackbox_proxy::Upstreams {
-                openai: &settings.upstreams.openai,
-                anthropic: &settings.upstreams.anthropic,
-                llama: &settings.upstreams.llama,
-            })?
-            .with_memory_budget(settings.memory_budget_mib << 20);
-            let proxy = match settings.storage_quota_mib {
-                Some(mib) => proxy.with_storage_quota(mib << 20),
-                None => proxy,
-            };
-            let listener =
-                tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await?;
-            let proxy = proxy.with_listen_address(listener.local_addr()?);
-            let proxy = match std::env::current_exe() {
-                Ok(path) => proxy.with_executable(path.display().to_string()),
-                Err(_) => proxy,
-            };
-            let proxy = if settings.redact {
-                proxy
-            } else {
-                tracing::warn!("credential masking is off; bodies are stored exactly as sent");
-                proxy.without_redaction()
-            };
-            let store = blackbox_store::Store::open(&project).await?;
-            let token = blackbox_proxy::ApiToken::load_or_create(&project)
-                .context("could not read or create the API token")?;
-            let (session, branch) = store.create_session("Proxy").await?;
-            let app = proxy
-                .router(store, &branch, token.clone())
-                .merge(config_api::routes(
-                    config_api::ConfigState {
-                        project: project.clone(),
-                        flags,
-                        running: settings.clone(),
-                        lock: Default::default(),
-                    },
-                    token.clone(),
-                ))
-                .fallback(axum::routing::get(assets::serve));
-            let address = listener.local_addr()?;
-            tracing::info!(%address, session_id = session.id, "Blackbox proxy listening");
+            let serving = recorder::serve(&project, flags, settings, port, "Proxy").await?;
+            tracing::info!(address = %serving.address, session_id = serving.session.id, "Blackbox proxy listening");
             // The link signs the browser in; keep it out of shared logs.
-            println!("Dashboard: http://{address}/auth?token={}", token.as_str());
-            let result = axum::serve(listener, app)
-                .with_graceful_shutdown(async {
-                    let _ = tokio::signal::ctrl_c().await;
-                })
-                .await;
-            proxy.finish().await;
-            result?;
+            println!("Dashboard: {}", serving.dashboard());
+            serving.until_interrupted().await?;
         }
         Command::Rewind {
             session_id,

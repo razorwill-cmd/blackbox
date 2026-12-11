@@ -8,7 +8,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub use db::{Store, StoreChange};
+pub use db::{NewRun, Store, StoreChange};
 pub use exclude::{DEFAULT_EXCLUSIONS, IGNORE_FILE};
 pub use snapshot::{GcReport, diff_manifests, restore_workspace, snapshot_workspace};
 

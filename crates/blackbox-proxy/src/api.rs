@@ -22,8 +22,8 @@ use axum::{
     routing::{get, post},
 };
 use blackbox_core::{
-    Branch, Event, GcResult, PrivacyStatus, RecorderStatus, RestorePreview, Session, SessionStats,
-    SnapshotDiff, SnapshotManifest, SnapshotRecord, StorageStats, UsageStats,
+    Branch, Event, GcResult, PrivacyStatus, RecorderStatus, RestorePreview, RunRecord, Session,
+    SessionStats, SnapshotDiff, SnapshotManifest, SnapshotRecord, StorageStats, UsageStats,
 };
 use blackbox_store::Store;
 
@@ -46,6 +46,8 @@ pub fn routes(store: Store, token: ApiToken) -> Router {
         .route("/api/snapshots/{id}/restore-preview", get(restore_preview))
         .route("/api/snapshots/{id}/restore", post(restore))
         .route("/api/storage", get(storage))
+        .route("/api/runs", get(runs))
+        .route("/api/runs/{id}", get(run))
         .route("/api/gc", get(gc_preview).post(gc_run))
         .route("/ws", get(crate::ws::upgrade))
         .route_layer(middleware::from_fn_with_state(
@@ -345,6 +347,33 @@ struct SnapshotsQuery {
     before: Option<i64>,
     /// Only captures with this label, such as `pre_rewind_safety`.
     label: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RunsQuery {
+    limit: Option<u32>,
+    /// Only runs older than this run `id`, to page back.
+    before: Option<i64>,
+}
+
+/// `GET /api/runs`: agents launched with `blackbox run`, newest first.
+async fn runs(
+    State(store): State<Store>,
+    Query(query): Query<RunsQuery>,
+) -> Result<Json<Vec<RunRecord>>, ApiError> {
+    let limit = query.limit.unwrap_or(50);
+    if !(1..=500).contains(&limit) {
+        return Err(ApiError::Client(
+            StatusCode::BAD_REQUEST,
+            "limit must be from 1 to 500",
+        ));
+    }
+    Ok(Json(store.runs_page(query.before, limit).await?))
+}
+
+async fn run(State(store): State<Store>, Path(id): Path<i64>) -> Result<Json<RunRecord>, ApiError> {
+    Ok(Json(store.run(id).await?))
 }
 
 async fn snapshots(

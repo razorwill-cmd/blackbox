@@ -828,3 +828,109 @@ async fn blackbox_credentials_never_reach_the_provider() {
     assert_eq!(seen["authorization"], json!(["Bearer sk-provider"]));
     assert!(!seen.to_string().contains(TOKEN));
 }
+
+#[tokio::test]
+async fn a_full_memory_budget_refuses_uploads_and_reports_itself() {
+    let root = tempdir().unwrap();
+    let store = Store::open(root.path()).await.unwrap();
+    let (_, branch) = store.create_session("budget").await.unwrap();
+    let mut servers = JoinSet::new();
+    let upstream = listen(
+        Router::new().fallback(|| async { "{\"ok\":true}" }),
+        &mut servers,
+    )
+    .await;
+    let proxy = blackbox_proxy::RecordingProxy::new(Upstreams {
+        anthropic: &upstream,
+        ..Default::default()
+    })
+    .unwrap()
+    .with_memory_budget(0);
+    assert_eq!(
+        proxy.memory_stats().budget_bytes,
+        blackbox_proxy::MIN_MEMORY_BUDGET
+    );
+    let app = proxy.router(store.clone(), &branch, ApiToken::new(TOKEN));
+    let base = listen(app, &mut servers).await;
+    let messages = format!("{base}/anthropic/v1/messages");
+    let client = Client::new();
+
+    // The status endpoint is behind the token like the rest of the API.
+    let anonymous = client
+        .get(format!("{base}/api/recorder"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
+    let stats = || async {
+        client
+            .get(format!("{base}/api/recorder"))
+            .bearer_auth(TOKEN)
+            .send()
+            .await
+            .unwrap()
+            .json::<serde_json::Value>()
+            .await
+            .unwrap()
+    };
+
+    // Two stalled maximum-size uploads reserve the whole minimum budget.
+    let mut stalled = JoinSet::new();
+    for _ in 0..2 {
+        let (client, url) = (client.clone(), messages.clone());
+        stalled.spawn(async move {
+            let first = futures_util::stream::once(async {
+                Ok::<_, std::io::Error>(Bytes::from_static(b"{"))
+            });
+            let body = futures_util::StreamExt::chain(first, futures_util::stream::pending());
+            let _ = client
+                .post(url)
+                .header(
+                    header::CONTENT_LENGTH,
+                    blackbox_proxy::MAX_INFERENCE_REQUEST,
+                )
+                .body(reqwest::Body::wrap_stream(body))
+                .send()
+                .await;
+        });
+    }
+    timeout(LIMIT, async {
+        while stats().await["reserved_bytes"] != blackbox_proxy::MIN_MEMORY_BUDGET {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("stalled uploads never reserved the budget");
+
+    // A third upload waits for room, then is refused without reaching upstream.
+    let refused = timeout(
+        Duration::from_secs(20),
+        client.post(&messages).body("{\"stream\":false}").send(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(refused.headers()[header::RETRY_AFTER], "5");
+    assert_eq!(stats().await["rejected_uploads"], 1);
+
+    // Abandoned uploads give their budget back, and traffic flows again.
+    stalled.abort_all();
+    while stalled.join_next().await.is_some() {}
+    let accepted = client
+        .post(&messages)
+        .body("{\"stream\":false}")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(accepted.status(), StatusCode::OK);
+    accepted.bytes().await.unwrap();
+    timeout(LIMIT, async {
+        while stats().await["reserved_bytes"] != 0 {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("budget was not released");
+    proxy.finish().await;
+}

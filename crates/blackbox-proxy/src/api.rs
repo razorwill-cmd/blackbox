@@ -39,6 +39,18 @@ pub fn routes(store: Store, token: ApiToken) -> Router {
     api.merge(login).layer(middleware::from_fn(check_origin))
 }
 
+/// `GET /api/recorder`: the recorder's memory budget and what it dropped.
+pub(crate) fn recorder_routes(budget: crate::budget::Budget, token: ApiToken) -> Router {
+    Router::new()
+        .route(
+            "/api/recorder",
+            get(|State(budget): State<crate::budget::Budget>| async move { Json(budget.stats()) }),
+        )
+        .route_layer(middleware::from_fn_with_state(token, crate::auth::require))
+        .with_state(budget)
+        .layer(middleware::from_fn(check_origin))
+}
+
 // Browser POSTs can mutate the local filesystem, and WS bypasses browser CORS.
 // Native clients normally omit Origin. Browser UIs can mount this same router.
 pub(super) async fn check_origin(request: Request, next: Next) -> Response {

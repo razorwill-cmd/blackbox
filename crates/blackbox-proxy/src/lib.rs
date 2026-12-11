@@ -2,6 +2,7 @@
 //! the active recording branch. Upstream URLs are API roots, without "/v1".
 mod api;
 mod auth;
+mod budget;
 mod capture;
 mod pricing;
 mod usage;
@@ -9,6 +10,7 @@ mod ws;
 
 pub use api::routes as history_router;
 pub use auth::{ApiToken, TOKEN_FILE};
+pub use budget::{BudgetStats, DEFAULT_MEMORY_BUDGET, MIN_MEMORY_BUDGET};
 use tokio_util::task::TaskTracker;
 
 use axum::{
@@ -20,6 +22,7 @@ use axum::{
 };
 use blackbox_core::{Branch, EventKind, HttpMetadata};
 use blackbox_store::Store;
+use budget::{Budget, Reservation};
 use capture::{Capture, RECORD_LIMIT, tee};
 use futures_util::{StreamExt, pin_mut, stream};
 use reqwest::{Client, Url};
@@ -81,7 +84,7 @@ struct Proxy {
     client: Client,
     recordings: TaskTracker,
     finalizing: Arc<Semaphore>,
-    buffering: Arc<Semaphore>,
+    budget: Budget,
     base: String,
     provider: Provider,
     store: Store,
@@ -107,17 +110,17 @@ pub struct RecordingProxy {
     origins: [(Provider, Url); 3],
     recordings: TaskTracker,
     finalizing: Arc<Semaphore>,
-    buffering: Arc<Semaphore>,
+    budget: Budget,
 }
 
 /// Captured bodies are parsed and persisted at most this many at a time.
 const FINALIZERS: usize = 2;
 
 /// Inference requests are read whole so their tools can be checked before
-/// dispatch. Larger ones are refused with 413; at most `BUFFERING` are read
-/// and inspected at once, which bounds that phase to 4 x 64 MiB.
+/// dispatch. Larger ones are refused with 413. Their bytes, and the memory to
+/// decode and parse them, come from the shared memory budget; an upload that
+/// cannot get it within `ADMISSION_WAIT` is refused with 503.
 pub const MAX_INFERENCE_REQUEST: usize = 64 * 1024 * 1024;
-const BUFFERING: usize = 4;
 
 impl RecordingProxy {
     pub fn new(upstreams: Upstreams<'_>) -> Result<Self, Error> {
@@ -149,18 +152,31 @@ impl RecordingProxy {
             origins,
             recordings: TaskTracker::new(),
             finalizing: Arc::new(Semaphore::new(FINALIZERS)),
-            buffering: Arc::new(Semaphore::new(BUFFERING)),
+            budget: Budget::new(DEFAULT_MEMORY_BUDGET),
         })
     }
 
+    /// Bound what recording may hold in memory across all exchanges, in bytes.
+    /// Values below `MIN_MEMORY_BUDGET` are raised to it.
+    pub fn with_memory_budget(mut self, bytes: u64) -> Self {
+        self.budget = Budget::new(bytes.max(MIN_MEMORY_BUDGET));
+        self
+    }
+
+    /// Current use of the memory budget, also served at `/api/recorder`.
+    pub fn memory_stats(&self) -> BudgetStats {
+        self.budget.stats()
+    }
+
     pub fn router(&self, store: Store, branch: &Branch, token: ApiToken) -> Router {
-        let mut app = history_router(store.clone(), token.clone());
+        let mut app = history_router(store.clone(), token.clone())
+            .merge(api::recorder_routes(self.budget.clone(), token.clone()));
         for (provider, url) in &self.origins {
             let state = Proxy {
                 client: self.client.clone(),
                 recordings: self.recordings.clone(),
                 finalizing: self.finalizing.clone(),
-                buffering: self.buffering.clone(),
+                budget: self.budget.clone(),
                 base: url.as_str().trim_end_matches('/').into(),
                 provider: *provider,
                 store: store.clone(),
@@ -239,6 +255,19 @@ fn too_large() -> Response {
         .into_response()
 }
 
+fn busy(budget: &Budget) -> Response {
+    budget.note_rejected_upload();
+    let mut response = (
+        StatusCode::SERVICE_UNAVAILABLE,
+        "recorder memory budget is full; retry shortly",
+    )
+        .into_response();
+    response
+        .headers_mut()
+        .insert(header::RETRY_AFTER, header::HeaderValue::from_static("5"));
+    response
+}
+
 fn content_length(headers: &HeaderMap) -> Option<u64> {
     headers
         .get(header::CONTENT_LENGTH)?
@@ -249,8 +278,9 @@ fn content_length(headers: &HeaderMap) -> Option<u64> {
 }
 
 enum RequestBody {
-    /// Already buffered and inspected before dispatch.
-    Ready(Value, HttpMetadata),
+    /// Already buffered and inspected before dispatch. The reservation covers
+    /// the parsed value until it is stored.
+    Ready(Value, HttpMetadata, Reservation),
     Streamed(Capture, HttpMetadata),
 }
 
@@ -268,15 +298,15 @@ impl Proxy {
         let proxy = self.clone();
         self.recordings.spawn(async move {
             let source = match source {
-                RequestBody::Ready(body, http) => Ok((body, http)),
+                RequestBody::Ready(body, http, held) => Ok((body, http, held)),
                 RequestBody::Streamed(capture, http) => Err((capture.collect().await?, http)),
             };
             let _permit = proxy.finalizing.acquire().await.expect("never closed");
-            let (body, http) = match source {
+            let (body, http, _held) = match source {
                 Ok(ready) => ready,
                 Err((collected, http)) => {
-                    let (body, _, http) = collected.record(http, None).await?;
-                    (body, http)
+                    let recorded = collected.record(http, None, &proxy.budget).await?;
+                    (recorded.body, recorded.http, recorded.reservation)
                 }
             };
             let kind = EventKind::Request {
@@ -309,12 +339,15 @@ impl Proxy {
         // needs one too, and permits held while waiting could deadlock.
         let request = request.await??;
         let _permit = self.finalizing.acquire().await.expect("never closed");
-        let (body, usage, http) = collected.record(http, Some(self.provider)).await?;
+        let recorded = collected
+            .record(http, Some(self.provider), &self.budget)
+            .await?;
+        let (http, _held) = (recorded.http, recorded.reservation);
         let kind = EventKind::Response {
             request_id: request.id,
             status: status.as_u16(),
-            body,
-            usage,
+            body: recorded.body,
+            usage: recorded.usage,
         };
         self.store
             .log_http_event_with_snapshot(
@@ -383,18 +416,23 @@ async fn forward(State(proxy): State<Proxy>, request: Request) -> Response {
         .request(parts.method.clone(), format!("{}{path}", proxy.base));
     let mut http = metadata(&parts.method, path, &headers);
     let request_event;
+    // Covers a buffered inference upload until the upstream has answered.
+    let mut upload_reservation = Reservation::default();
     if parts.method == Method::POST && generation_endpoint(parts.uri.path()) {
         // Inspect tool declarations before starting inference. The saved state
         // must predate even a tool call contained in the first response frame.
         if content_length(&headers).is_some_and(|len| len > MAX_INFERENCE_REQUEST as u64) {
             return too_large();
         }
-        let buffering = proxy
-            .buffering
-            .clone()
-            .acquire_owned()
-            .await
-            .expect("never closed");
+        let deadline = tokio::time::Instant::now() + budget::ADMISSION_WAIT;
+        // Reserve the declared size up front; chunked uploads reserve as they grow.
+        let mut held = match content_length(&headers) {
+            Some(len) => match proxy.budget.reserve_until(len, 0, deadline).await {
+                Some(reservation) => reservation,
+                None => return busy(&proxy.budget),
+            },
+            None => Reservation::default(),
+        };
         let mut upload = body.into_data_stream();
         let mut buffer = Vec::new();
         while let Some(chunk) = upload.next().await {
@@ -404,27 +442,45 @@ async fn forward(State(proxy): State<Proxy>, request: Request) -> Response {
             if buffer.len() + chunk.len() > MAX_INFERENCE_REQUEST {
                 return too_large();
             }
+            let needed = (buffer.len() + chunk.len()) as u64;
+            if needed > held.bytes() {
+                let more = needed - held.bytes();
+                match proxy
+                    .budget
+                    .reserve_until(more, held.bytes(), deadline)
+                    .await
+                {
+                    Some(reservation) => held.merge(reservation),
+                    None => return busy(&proxy.budget),
+                }
+            }
             buffer.extend_from_slice(&chunk);
         }
         let bytes = Bytes::from(buffer);
         http.complete = true;
         let oversized = bytes.len() as u64 > RECORD_LIMIT;
         // `inspected` is true only for a body decoded and parsed as JSON.
-        let (value, inspected, http) = if oversized {
-            (capture::omitted(bytes.len() as u64), false, http)
+        let (value, inspected, parsed) = if oversized {
+            (
+                capture::omitted(bytes.len() as u64),
+                false,
+                Reservation::default(),
+            )
         } else {
-            let raw = bytes.clone();
-            let Ok(inspected) = tokio::task::spawn_blocking(move || {
-                let inspection = capture::inspect(raw.to_vec(), &http, None);
-                (inspection.body, inspection.json, http)
-            })
-            .await
-            else {
+            let result = capture::inspect_within(
+                bytes.clone(),
+                &http,
+                None,
+                &proxy.budget,
+                held.bytes(),
+                deadline,
+            )
+            .await;
+            let Ok((inspection, parsed)) = result else {
                 return StatusCode::INTERNAL_SERVER_ERROR.into_response();
             };
-            inspected
+            (inspection.body, inspection.json, parsed)
         };
-        drop(buffering);
         // A body that could not be decoded and parsed may declare tools: checkpoint anyway.
         let snapshot = if !inspected || tools_enabled(&value) {
             match proxy
@@ -445,8 +501,9 @@ async fn forward(State(proxy): State<Proxy>, request: Request) -> Response {
         } else {
             None
         };
-        request_event = proxy.record_request(RequestBody::Ready(value, http), snapshot);
+        request_event = proxy.record_request(RequestBody::Ready(value, http, parsed), snapshot);
         builder = builder.body(bytes);
+        upload_reservation = held;
     } else {
         let empty = body.is_end_stream();
         let (upload, capture) = tee(
@@ -456,6 +513,7 @@ async fn forward(State(proxy): State<Proxy>, request: Request) -> Response {
             } else {
                 content_length(&headers)
             },
+            proxy.budget.clone(),
         );
         request_event = proxy.record_request(RequestBody::Streamed(capture, http), None);
         if !empty {
@@ -487,13 +545,17 @@ async fn forward(State(proxy): State<Proxy>, request: Request) -> Response {
             } else {
                 content_length(&headers)
             };
-            let (stream, capture) = tee(upstream.bytes_stream(), expected);
+            let (stream, capture) = tee(upstream.bytes_stream(), expected, proxy.budget.clone());
             (status, headers, Body::from_stream(stream), capture)
         }
         Err(error) => {
             tracing::warn!(provider = proxy.provider.name(), error = %error.without_url(), "upstream request failed");
             let bytes = Bytes::from_static(b"upstream request failed");
-            let (stream, capture) = tee(stream::iter([Ok::<_, std::io::Error>(bytes)]), None);
+            let (stream, capture) = tee(
+                stream::iter([Ok::<_, std::io::Error>(bytes)]),
+                None,
+                proxy.budget.clone(),
+            );
             (
                 StatusCode::BAD_GATEWAY,
                 HeaderMap::new(),
@@ -502,6 +564,8 @@ async fn forward(State(proxy): State<Proxy>, request: Request) -> Response {
             )
         }
     };
+    // The upstream has the request body by the time it answers.
+    upload_reservation.release();
     let http = metadata(&parts.method, path, &headers);
     proxy.recordings.clone().spawn(async move {
         if let Err(error) = proxy

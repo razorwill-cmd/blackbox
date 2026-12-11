@@ -34,6 +34,12 @@ enum Command {
         anthropic_upstream: String,
         #[arg(long, default_value = "http://127.0.0.1:8080")]
         llama_upstream: String,
+        /// Memory the recorder may hold for bodies across all exchanges, in MiB
+        /// (minimum 128). Past it, recordings are replaced by placeholders and
+        /// inference uploads get 503; traffic is never slowed.
+        #[arg(long, value_name = "MIB", default_value_t = 512,
+              value_parser = clap::value_parser!(u64).range(128..=1 << 20))]
+        memory_budget: u64,
     },
     /// Serve the project's checkpoints over MCP on stdin and stdout.
     Mcp {
@@ -80,12 +86,14 @@ async fn main() -> Result<()> {
             openai_upstream,
             anthropic_upstream,
             llama_upstream,
+            memory_budget,
         } => {
             let proxy = blackbox_proxy::RecordingProxy::new(blackbox_proxy::Upstreams {
                 openai: &openai_upstream,
                 anthropic: &anthropic_upstream,
                 llama: &llama_upstream,
-            })?;
+            })?
+            .with_memory_budget(memory_budget << 20);
             let listener =
                 tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await?;
             let store = blackbox_store::Store::open(&project).await?;

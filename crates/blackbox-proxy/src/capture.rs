@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     fs::File,
     io::{Cursor, Read, Seek, Write},
     sync::{
@@ -12,14 +13,41 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use blackbox_core::{HttpMetadata, TokenUsage};
 use futures_util::{Stream, StreamExt, pin_mut};
 use serde_json::{Value, json};
-use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
+use tokio::{
+    sync::mpsc::{UnboundedReceiver, unbounded_channel},
+    time::Instant,
+};
 
-use crate::{Error, Provider, usage};
+use crate::{
+    Error, Provider,
+    budget::{self, Budget, Reservation},
+    usage,
+};
+
+/// Why a recording copy was abandoned while live traffic continued.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Omission {
+    /// This stream queued more than `QUEUE_LIMIT` for the recorder.
+    Queue,
+    /// The shared memory budget had no room.
+    Budget,
+}
+
+impl Omission {
+    pub(crate) fn placeholder(self, bytes: u64) -> Value {
+        let reason = match self {
+            Self::Queue => "recorder fell behind the stream; body not recorded",
+            Self::Budget => "recorder memory budget exhausted; body not recorded",
+        };
+        json!({"omitted": reason, "bytes": bytes})
+    }
+}
 
 enum Frame {
-    Data(Bytes),
-    /// The recorder fell behind by more than `QUEUE_LIMIT`; no more data follows.
-    Overflow,
+    /// A chunk and the budget it holds until the recorder has stored it.
+    Data(Bytes, Reservation),
+    /// No more data follows; the copy is abandoned for this reason.
+    Overflow(Omission),
     End,
     Failed,
 }
@@ -41,11 +69,13 @@ pub(crate) struct Capture {
 }
 
 /// Only the HTTP consumer polls the source. Enqueueing a refcounted copy never
-/// waits on the recorder, and at most `QUEUE_LIMIT` bytes wait in the queue.
+/// waits on the recorder: each chunk takes budget without waiting, at most
+/// `QUEUE_LIMIT` bytes wait in the queue, and otherwise the copy is dropped.
 /// Dropping the HTTP body also drops the upstream stream.
 pub(crate) fn tee<S, E>(
     source: S,
     expected: Option<u64>,
+    budget: Budget,
 ) -> (impl Stream<Item = Result<Bytes, E>>, Capture)
 where
     S: Stream<Item = Result<Bytes, E>>,
@@ -63,12 +93,22 @@ where
                     shared.total.fetch_add(len, Ordering::Relaxed);
                     if !overflowed {
                         // Only this producer adds; the recorder only subtracts.
-                        if shared.queued.load(Ordering::Acquire) + len > QUEUE_LIMIT {
-                            overflowed = true;
-                            let _ = tx.send(Frame::Overflow);
-                        } else {
+                        let reason = if shared.queued.load(Ordering::Acquire) + len > QUEUE_LIMIT {
+                            Some(Omission::Queue)
+                        } else if let Some(reservation) = budget.try_reserve(len) {
                             shared.queued.fetch_add(len, Ordering::AcqRel);
-                            let _ = tx.send(Frame::Data(bytes.clone()));
+                            let _ = tx.send(Frame::Data(bytes.clone(), reservation));
+                            None
+                        } else {
+                            Some(Omission::Budget)
+                        };
+                        if let Some(reason) = reason {
+                            overflowed = true;
+                            match reason {
+                                Omission::Queue => budget.note_omitted_queue(),
+                                Omission::Budget => budget.note_omitted_budget(),
+                            }
+                            let _ = tx.send(Frame::Overflow(reason));
                         }
                     }
                     yield Ok(bytes);
@@ -100,14 +140,19 @@ pub(crate) fn omitted(bytes: u64) -> Value {
     json!({"omitted": "body exceeds the 32 MiB recording limit", "bytes": bytes})
 }
 
-/// A fully received recording copy, spilled to disk past 1 MiB.
+/// Spill the in-memory part of a capture to disk once it reaches this size.
+const SPILL_AT: usize = 1024 * 1024;
+
+/// A fully received recording copy, spilled to disk past 1 MiB. The part
+/// still in memory keeps its budget until the copy is stored or dropped.
 pub(crate) struct Collected {
     spool: Option<File>,
     pending: Vec<u8>,
+    pending_reservation: Reservation,
     total: u64,
     end: bool,
     failed: bool,
-    overflowed: bool,
+    omission: Option<Omission>,
     expected: Option<u64>,
 }
 
@@ -118,21 +163,23 @@ impl Capture {
         let mut out = Collected {
             spool: None,
             pending: Vec::new(),
+            pending_reservation: Reservation::default(),
             total: 0,
             end: false,
             failed: false,
-            overflowed: false,
+            omission: None,
             expected: self.expected,
         };
         while let Some(frame) = self.frames.recv().await {
             match frame {
-                Frame::Overflow => {
-                    out.overflowed = true;
+                Frame::Overflow(reason) => {
+                    out.omission = Some(reason);
                     out.pending = Vec::new();
+                    out.pending_reservation.release();
                     out.spool = None;
                 }
-                Frame::Data(_) if out.overflowed => {}
-                Frame::Data(chunk) => {
+                Frame::Data(..) if out.omission.is_some() => {}
+                Frame::Data(chunk, reservation) => {
                     self.counters
                         .queued
                         .fetch_sub(chunk.len() as u64, Ordering::AcqRel);
@@ -140,11 +187,13 @@ impl Capture {
                     if out.total > RECORD_LIMIT {
                         // Past the limit only the size is recorded. Release the copy.
                         out.pending = Vec::new();
+                        out.pending_reservation.release();
                         out.spool = None;
                         continue;
                     }
                     out.pending.extend_from_slice(&chunk);
-                    if out.pending.len() >= 1024 * 1024 {
+                    out.pending_reservation.merge(reservation);
+                    if out.pending.len() >= SPILL_AT {
                         let batch = std::mem::take(&mut out.pending);
                         let spool = out.spool.take();
                         out.spool = Some(
@@ -158,6 +207,7 @@ impl Capture {
                             })
                             .await??,
                         );
+                        out.pending_reservation.release();
                     }
                 }
                 Frame::End => {
@@ -180,29 +230,46 @@ impl Capture {
         self,
         http: HttpMetadata,
         provider: Option<Provider>,
+        budget: &Budget,
     ) -> Result<(Value, Option<TokenUsage>, HttpMetadata), Error> {
-        self.collect().await?.record(http, provider).await
+        let recorded = self.collect().await?.record(http, provider, budget).await?;
+        Ok((recorded.body, recorded.usage, recorded.http))
     }
 }
 
 impl Collected {
-    /// Load, decode, and parse the copy. This holds the whole body in memory
-    /// several times over, so callers limit how many run at once.
+    /// Load, decode, and parse the copy under a budget reservation. Callers
+    /// also limit how many run at once. If the budget stays full for
+    /// `FINALIZE_WAIT`, a placeholder is stored instead of the body.
     pub(crate) async fn record(
-        self,
+        mut self,
         mut http: HttpMetadata,
         provider: Option<Provider>,
-    ) -> Result<(Value, Option<TokenUsage>, HttpMetadata), Error> {
-        tokio::task::spawn_blocking(move || {
-            // Hyper may stop polling after Content-Length bytes, without an EOF poll.
-            http.complete = !self.failed && self.expected.map_or(self.end, |len| len == self.total);
-            if self.overflowed {
-                let reason = "recorder fell behind the stream; body not recorded";
-                return Ok((json!({"omitted": reason, "bytes": self.total}), None, http));
+        budget: &Budget,
+    ) -> Result<Recorded, Error> {
+        // Hyper may stop polling after Content-Length bytes, without an EOF poll.
+        http.complete = !self.failed && self.expected.map_or(self.end, |len| len == self.total);
+        if let Some(reason) = self.omission {
+            return Ok(Recorded::bare(reason.placeholder(self.total), http));
+        }
+        if self.total > RECORD_LIMIT {
+            return Ok(Recorded::bare(omitted(self.total), http));
+        }
+        let deadline = Instant::now() + budget::FINALIZE_WAIT;
+        let mut held = std::mem::take(&mut self.pending_reservation);
+        // Room to load the spooled part back into memory.
+        let load = self.total.saturating_sub(held.bytes());
+        match budget.reserve_until(load, held.bytes(), deadline).await {
+            Some(more) => held.merge(more),
+            None => {
+                budget.note_omitted_budget();
+                return Ok(Recorded::bare(
+                    Omission::Budget.placeholder(self.total),
+                    http,
+                ));
             }
-            if self.total > RECORD_LIMIT {
-                return Ok((omitted(self.total), None, http));
-            }
+        }
+        let (bytes, http) = tokio::task::spawn_blocking(move || {
             let bytes = match self.spool {
                 None => self.pending,
                 Some(mut file) => {
@@ -213,11 +280,94 @@ impl Collected {
                     bytes
                 }
             };
-            let inspected = inspect(bytes, &http, provider);
-            Ok((inspected.body, inspected.usage, http))
+            Ok::<_, Error>((Bytes::from(bytes), http))
         })
-        .await?
+        .await??;
+        let (inspection, parsed) =
+            inspect_within(bytes, &http, provider, budget, held.bytes(), deadline).await?;
+        // The loaded wire bytes are freed now; the parsed value lives on.
+        drop(held);
+        Ok(Recorded {
+            body: inspection.body,
+            usage: inspection.usage,
+            http,
+            reservation: parsed,
+        })
     }
+}
+
+/// A body ready to store. Keep `reservation` until the event is written.
+pub(crate) struct Recorded {
+    pub body: Value,
+    pub usage: Option<TokenUsage>,
+    pub http: HttpMetadata,
+    pub reservation: Reservation,
+}
+
+impl Recorded {
+    fn bare(body: Value, http: HttpMetadata) -> Self {
+        Self {
+            body,
+            usage: None,
+            http,
+            reservation: Reservation::default(),
+        }
+    }
+}
+
+/// Inspect `bytes` after reserving budget for decoding and parsing them;
+/// `held` is what the caller already holds for the wire bytes. Compressed
+/// bodies first reserve for a modest expansion and grow only if needed.
+/// Returns the inspection and the reservation covering the parsed value, which
+/// the caller keeps until the value is stored. If the budget stays full until
+/// `deadline`, the result is an uninspected placeholder.
+pub(crate) async fn inspect_within(
+    bytes: Bytes,
+    http: &HttpMetadata,
+    provider: Option<Provider>,
+    budget: &Budget,
+    held: u64,
+    deadline: Instant,
+) -> Result<(Inspection, Reservation), Error> {
+    let wire = bytes.len() as u64;
+    let encoded = encoded(http);
+    let mut allowance = if encoded {
+        budget::first_allowance(wire, DECODED_LIMIT)
+    } else {
+        0
+    };
+    let mut reservation = Reservation::default();
+    loop {
+        let wanted = budget::inspection_estimate(wire, allowance, encoded);
+        let extra = wanted.saturating_sub(reservation.bytes());
+        let total_held = held + reservation.bytes();
+        match budget.reserve_until(extra, total_held, deadline).await {
+            Some(more) => reservation.merge(more),
+            None => {
+                budget.note_omitted_budget();
+                let placeholder = Inspection::opaque(Omission::Budget.placeholder(wire));
+                return Ok((placeholder, Reservation::default()));
+            }
+        }
+        let limit = if encoded { allowance } else { DECODED_LIMIT };
+        let (bytes_back, http_copy) = (bytes.clone(), http.clone());
+        let inspection =
+            tokio::task::spawn_blocking(move || inspect(&bytes_back, &http_copy, provider, limit))
+                .await?;
+        if inspection.over_limit && allowance < DECODED_LIMIT {
+            allowance = DECODED_LIMIT;
+            continue;
+        }
+        return Ok((inspection, reservation));
+    }
+}
+
+fn encoded(http: &HttpMetadata) -> bool {
+    http.content_encoding.as_deref().is_some_and(|names| {
+        names
+            .split(',')
+            .any(|n| !matches!(n.trim().to_ascii_lowercase().as_str(), "" | "identity"))
+    })
 }
 
 /// What the recorder made of a body. `body` is only for display; safety
@@ -227,6 +377,8 @@ pub(super) struct Inspection {
     pub body: Value,
     pub usage: Option<TokenUsage>,
     pub json: bool,
+    /// Decoding stopped at the limit it was given.
+    pub over_limit: bool,
 }
 
 impl Inspection {
@@ -235,22 +387,27 @@ impl Inspection {
             body,
             usage: None,
             json: false,
+            over_limit: false,
         }
     }
 }
 
+/// Decode and parse a body, stopping decoding at `decoded_limit` bytes.
 pub(super) fn inspect(
-    bytes: Vec<u8>,
+    bytes: &[u8],
     http: &HttpMetadata,
     provider: Option<Provider>,
+    decoded_limit: u64,
 ) -> Inspection {
     let wire = bytes.len() as u64;
-    let bytes = match decode(bytes, http.content_encoding.as_deref()) {
-        Ok(bytes) => bytes,
-        Err(Undecoded::Raw(raw)) => return Inspection::opaque(binary(&raw)),
+    let decoded = match decode(bytes, http.content_encoding.as_deref(), decoded_limit) {
+        Ok(decoded) => decoded,
+        Err(Undecoded::Raw) => return Inspection::opaque(binary(bytes)),
         Err(Undecoded::TooLarge) => {
             let reason = "decoded body exceeds the 64 MiB recording limit";
-            return Inspection::opaque(json!({"omitted": reason, "bytes": wire}));
+            let mut placeholder = Inspection::opaque(json!({"omitted": reason, "bytes": wire}));
+            placeholder.over_limit = true;
+            return placeholder;
         }
     };
     let sse = http
@@ -258,26 +415,28 @@ pub(super) fn inspect(
         .as_deref()
         .and_then(|s| s.split(';').next())
         .is_some_and(|s| s.trim().eq_ignore_ascii_case("text/event-stream"));
-    if !sse && let Ok(body) = serde_json::from_slice(&bytes) {
+    if !sse && let Ok(body) = serde_json::from_slice(&decoded) {
         let usage = provider.and_then(|p| usage::from_json(p, &body));
         return Inspection {
             body,
             usage,
             json: true,
+            over_limit: false,
         };
     }
-    match String::from_utf8(bytes) {
+    match std::str::from_utf8(&decoded) {
         Ok(text) => {
             let usage = provider
                 .filter(|_| sse)
-                .and_then(|p| usage::from_sse(p, &text));
+                .and_then(|p| usage::from_sse(p, text));
             Inspection {
-                body: Value::String(text),
+                body: Value::String(text.to_owned()),
                 usage,
                 json: false,
+                over_limit: false,
             }
         }
-        Err(err) => Inspection::opaque(binary(err.as_bytes())),
+        Err(_) => Inspection::opaque(binary(&decoded)),
     }
 }
 
@@ -292,20 +451,24 @@ const MAX_ENCODINGS: usize = 3;
 
 enum Undecoded {
     /// Unknown, stacked too deep, or corrupt: keep the original wire bytes.
-    Raw(Vec<u8>),
+    Raw,
     TooLarge,
 }
 
 // Decode only the recording copy. On unknown or incomplete encodings retain
 // the original wire bytes (also useful for inspecting interrupted streams).
-fn decode(raw: Vec<u8>, encoding: Option<&str>) -> Result<Vec<u8>, Undecoded> {
+fn decode<'a>(
+    raw: &'a [u8],
+    encoding: Option<&str>,
+    limit: u64,
+) -> Result<Cow<'a, [u8]>, Undecoded> {
     let mut decoded: Option<Vec<u8>> = None;
     let names: Vec<&str> = encoding.unwrap_or("").split(',').collect();
     if names.len() > MAX_ENCODINGS {
-        return Err(Undecoded::Raw(raw));
+        return Err(Undecoded::Raw);
     }
     for name in names.into_iter().rev() {
-        let src = Cursor::new(decoded.as_deref().unwrap_or(&raw));
+        let src = Cursor::new(decoded.as_deref().unwrap_or(raw));
         let reader: Box<dyn Read> = match name.trim().to_ascii_lowercase().as_str() {
             "" | "identity" => continue,
             "gzip" | "x-gzip" => Box::new(flate2::read::MultiGzDecoder::new(src)),
@@ -313,27 +476,31 @@ fn decode(raw: Vec<u8>, encoding: Option<&str>) -> Result<Vec<u8>, Undecoded> {
             "br" => Box::new(brotli::Decompressor::new(src, 8192)),
             "zstd" => match zstd::Decoder::new(src) {
                 Ok(decoder) => Box::new(decoder),
-                Err(_) => return Err(Undecoded::Raw(raw)),
+                Err(_) => return Err(Undecoded::Raw),
             },
-            _ => return Err(Undecoded::Raw(raw)),
+            _ => return Err(Undecoded::Raw),
         };
         let mut out = Vec::new();
-        let result = reader.take(DECODED_LIMIT + 1).read_to_end(&mut out);
+        let result = reader.take(limit + 1).read_to_end(&mut out);
         if result.is_err() {
-            return Err(Undecoded::Raw(raw));
+            return Err(Undecoded::Raw);
         }
-        if out.len() as u64 > DECODED_LIMIT {
+        if out.len() as u64 > limit {
             return Err(Undecoded::TooLarge);
         }
         decoded = Some(out);
     }
-    Ok(decoded.unwrap_or(raw))
+    Ok(decoded.map_or(Cow::Borrowed(raw), Cow::Owned))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use futures_util::stream;
+
+    fn roomy() -> Budget {
+        Budget::new(budget::DEFAULT_MEMORY_BUDGET)
+    }
 
     fn http(encoding: Option<&str>) -> HttpMetadata {
         HttpMetadata {
@@ -353,16 +520,26 @@ mod tests {
         let wire = gz.finish().unwrap();
         let bytes = wire.len() as u64;
         assert!(bytes < 1024 * 1024);
-        let bomb = inspect(wire, &http(Some("gzip")), None);
+        let bomb = inspect(&wire, &http(Some("gzip")), None, DECODED_LIMIT);
         assert_eq!(bomb.body["bytes"], bytes);
         assert!(bomb.body["omitted"].as_str().unwrap().contains("decoded"));
         assert!(bomb.usage.is_none() && !bomb.json);
         // Encodings stacked deeper than the limit are kept raw, not decoded.
-        let deep = inspect(b"{}".to_vec(), &http(Some("gzip, gzip, gzip, gzip")), None);
+        let deep = inspect(
+            b"{}",
+            &http(Some("gzip, gzip, gzip, gzip")),
+            None,
+            DECODED_LIMIT,
+        );
         assert_eq!(deep.body["encoding"], "base64");
         assert!(!deep.json);
         // A JSON body that merely looks like a placeholder still counts as JSON.
-        let lookalike = inspect(br#"{"omitted":"x","bytes":1}"#.to_vec(), &http(None), None);
+        let lookalike = inspect(
+            br#"{"omitted":"x","bytes":1}"#,
+            &http(None),
+            None,
+            DECODED_LIMIT,
+        );
         assert!(lookalike.json);
     }
 
@@ -371,12 +548,12 @@ mod tests {
         let chunk = Bytes::from(vec![b'a'; 1024 * 1024]);
         let count = (QUEUE_LIMIT / chunk.len() as u64) as usize + 4;
         let input = (0..count).map(|_| Ok::<_, std::io::Error>(chunk.clone()));
-        let (stream, capture) = tee(stream::iter(input), None);
+        let (stream, capture) = tee(stream::iter(input), None, roomy());
         // Forward everything before the recorder reads a single frame.
         let forwarded: Vec<_> = stream.collect().await;
         assert_eq!(forwarded.len(), count);
         assert!(capture.counters.queued.load(Ordering::Relaxed) <= QUEUE_LIMIT);
-        let (body, _, http) = capture.finish(http(None), None).await.unwrap();
+        let (body, _, http) = capture.finish(http(None), None, &roomy()).await.unwrap();
         assert_eq!(body["bytes"], (count * chunk.len()) as u64);
         assert!(body["omitted"].as_str().unwrap().contains("fell behind"));
         assert!(http.complete);
@@ -386,7 +563,12 @@ mod tests {
     async fn spooled_capture_preserves_every_chunk_and_the_tail() {
         let prefix = vec![b'a'; 1024 * 1024];
         let input = [Bytes::from(prefix.clone()), Bytes::from_static(b"end")];
-        let (stream, capture) = tee(stream::iter(input.map(Ok::<_, std::io::Error>)), None);
+        let budget = roomy();
+        let (stream, capture) = tee(
+            stream::iter(input.map(Ok::<_, std::io::Error>)),
+            None,
+            budget.clone(),
+        );
         let http = HttpMetadata {
             method: "GET".into(),
             path_and_query: "/".into(),
@@ -394,10 +576,62 @@ mod tests {
             content_encoding: None,
             complete: false,
         };
-        let (_, result) = tokio::join!(stream.collect::<Vec<_>>(), capture.finish(http, None));
+        let (_, result) = tokio::join!(
+            stream.collect::<Vec<_>>(),
+            capture.finish(http, None, &budget)
+        );
         let (body, _, http) = result.unwrap();
         let text = body.as_str().unwrap();
         assert_eq!(text.as_bytes(), [prefix.as_slice(), b"end"].concat());
         assert!(http.complete);
+        assert_eq!(budget.stats().reserved_bytes, 0);
+    }
+
+    #[tokio::test]
+    async fn a_full_budget_drops_the_copy_not_the_traffic_and_frees_everything() {
+        let budget = Budget::new(4 * 1024 * 1024);
+        let chunk = Bytes::from(vec![b'b'; 1024 * 1024]);
+        let input = (0..8).map(|_| Ok::<_, std::io::Error>(chunk.clone()));
+        let (stream, capture) = tee(stream::iter(input), None, budget.clone());
+        let forwarded: Vec<_> = stream.collect().await;
+        assert_eq!(forwarded.len(), 8);
+        // Queued chunks hold their budget until the recorder has them.
+        assert_eq!(budget.stats().reserved_bytes, 4 * 1024 * 1024);
+        let (body, _, http) = capture.finish(http(None), None, &budget).await.unwrap();
+        assert!(body["omitted"].as_str().unwrap().contains("memory budget"));
+        assert_eq!(body["bytes"], 8 * 1024 * 1024);
+        assert!(http.complete);
+        let stats = budget.stats();
+        assert_eq!(stats.reserved_bytes, 0);
+        assert_eq!(stats.omitted_for_budget, 1);
+    }
+
+    #[tokio::test]
+    async fn compressed_bodies_reserve_more_only_when_they_expand() {
+        let budget = roomy();
+        let plain = format!("{{\"pad\":\"{}\"}}", "x".repeat(4 * 1024 * 1024));
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+        gz.write_all(plain.as_bytes()).unwrap();
+        let wire = Bytes::from(gz.finish().unwrap());
+        let deadline = Instant::now() + std::time::Duration::from_secs(1);
+        let (inspection, held) =
+            inspect_within(wire, &http(Some("gzip")), None, &budget, 0, deadline)
+                .await
+                .unwrap();
+        // The first guess (10x wire) was too small; the retry decoded it fully.
+        assert!(inspection.json);
+        assert!(held.bytes() >= DECODED_LIMIT);
+        drop(held);
+        assert_eq!(budget.stats().reserved_bytes, 0);
+        // With no room at all, the body is an uninspected placeholder.
+        let tiny = Budget::new(1024);
+        let _all = tiny.try_reserve(1024).unwrap();
+        let soon = Instant::now() + std::time::Duration::from_millis(20);
+        let (starved, _) =
+            inspect_within(Bytes::from_static(b"{}"), &http(None), None, &tiny, 0, soon)
+                .await
+                .unwrap();
+        assert!(!starved.json);
+        assert_eq!(tiny.stats().omitted_for_budget, 1);
     }
 }

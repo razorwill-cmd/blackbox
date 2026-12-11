@@ -9,6 +9,8 @@ use std::{fs, io, path::Path};
 
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 
+use blackbox_core::ExclusionStatus;
+
 use crate::{Error, Result};
 
 /// The project-root file that adds or negates exclusions.
@@ -73,4 +75,35 @@ pub(crate) fn excluded(policy: &Gitignore, relative: &Path, is_dir: bool) -> boo
         && policy
             .matched_path_or_any_parents(relative, is_dir)
             .is_ignore()
+}
+
+/// The exclusions in effect for `root`, for display. An unusable
+/// `.blackboxignore` is reported in `error` rather than failing.
+pub fn status(root: &Path) -> ExclusionStatus {
+    let mut status = ExclusionStatus {
+        defaults: DEFAULT_EXCLUSIONS.iter().map(|s| (*s).to_owned()).collect(),
+        ..ExclusionStatus::default()
+    };
+    let path = root.join(IGNORE_FILE);
+    status.ignore_file = fs::symlink_metadata(&path).is_ok();
+    if status.ignore_file {
+        match fs::read_to_string(&path) {
+            Ok(text) => {
+                status.rules = text
+                    .lines()
+                    .map(str::trim_end)
+                    .filter(|l| !l.trim().is_empty() && !l.starts_with('#'))
+                    .take(500)
+                    .map(str::to_owned)
+                    .collect();
+            }
+            Err(e) => status.error = Some(e.to_string()),
+        }
+    }
+    if status.error.is_none()
+        && let Err(e) = policy(root)
+    {
+        status.error = Some(e.to_string());
+    }
+    status
 }

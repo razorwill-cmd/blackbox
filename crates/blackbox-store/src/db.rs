@@ -6,9 +6,9 @@ use std::{
 use tokio::sync::broadcast;
 
 use blackbox_core::{
-    Branch, Event, EventKind, HttpMetadata, Session, SessionStats, SnapshotManifest,
-    SnapshotRecord, UsageBucket, UsageGroup, UsageStats, UsageTotals, WsMessage, bucket_size,
-    expects_usage,
+    Branch, Event, EventKind, HttpMetadata, PRE_REWIND_SAFETY, Session, SessionStats,
+    SnapshotManifest, SnapshotRecord, StorageStats, UsageBucket, UsageGroup, UsageStats,
+    UsageTotals, WsMessage, bucket_size, expects_usage,
 };
 use sqlx::{
     Row, SqlitePool,
@@ -674,6 +674,35 @@ impl Store {
             event_id: event.id,
         });
         Ok((record, event))
+    }
+
+    /// Capture counts for [`Store::storage_stats`]; file sizes are filled in there.
+    pub(crate) async fn capture_counts(&self) -> Result<StorageStats> {
+        let (snapshots, captures, safety, timeline, oldest): (i64, i64, i64, i64, Option<i64>) =
+            sqlx::query_as(
+                "SELECT (SELECT COUNT(*) FROM snapshots),
+                        (SELECT COUNT(*) FROM snapshot_history),
+                        (SELECT COUNT(*) FROM snapshot_history WHERE label = ?),
+                        (SELECT COUNT(DISTINCT snapshot_id) FROM events WHERE snapshot_id IS NOT NULL),
+                        (SELECT MIN(created_at_ms) FROM snapshot_history)",
+            )
+            .bind(PRE_REWIND_SAFETY)
+            .fetch_one(&self.pool)
+            .await?;
+        Ok(StorageStats {
+            snapshots: snapshots as u64,
+            captures: captures as u64,
+            safety_captures: safety as u64,
+            timeline_snapshots: timeline as u64,
+            oldest_capture_ms: oldest,
+            ..StorageStats::default()
+        })
+    }
+
+    /// The snapshot exclusions in effect for this project.
+    pub async fn exclusion_status(&self) -> Result<blackbox_core::ExclusionStatus> {
+        let root = self.project_root().to_owned();
+        Ok(tokio::task::spawn_blocking(move || crate::exclude::status(&root)).await?)
     }
 
     pub async fn recent_captures(&self, limit: u32) -> Result<Vec<SnapshotRecord>> {

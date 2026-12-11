@@ -11,6 +11,9 @@ pub enum Page {
     Timeline,
     Usage,
     Recorder,
+    Checkpoints,
+    Privacy,
+    Storage,
     About,
 }
 
@@ -31,6 +34,10 @@ pub const NAVIGATION: &[Section] = &[
         pages: &[Page::Usage, Page::Recorder],
     },
     Section {
+        title: "Protect",
+        pages: &[Page::Checkpoints, Page::Privacy, Page::Storage],
+    },
+    Section {
         title: "Help",
         pages: &[Page::About],
     },
@@ -44,6 +51,9 @@ impl Page {
             Self::Timeline => "timeline",
             Self::Usage => "usage",
             Self::Recorder => "recorder",
+            Self::Checkpoints => "checkpoints",
+            Self::Privacy => "privacy",
+            Self::Storage => "storage",
             Self::About => "about",
         }
     }
@@ -55,6 +65,9 @@ impl Page {
             Self::Timeline => "Timeline",
             Self::Usage => "Tokens & cost",
             Self::Recorder => "Recorder health",
+            Self::Checkpoints => "Checkpoints",
+            Self::Privacy => "Privacy",
+            Self::Storage => "Storage",
             Self::About => "About Blackbox",
         }
     }
@@ -67,6 +80,9 @@ impl Page {
             Self::Timeline => "branch",
             Self::Usage => "chart",
             Self::Recorder => "gauge",
+            Self::Checkpoints => "rewind",
+            Self::Privacy => "shield",
+            Self::Storage => "disk",
             Self::About => "info",
         }
     }

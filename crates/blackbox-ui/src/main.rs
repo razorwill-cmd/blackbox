@@ -27,6 +27,8 @@ mod prefs;
 #[cfg(target_arch = "wasm32")]
 mod recorder;
 #[cfg(any(target_arch = "wasm32", test))]
+mod recovery;
+#[cfg(any(target_arch = "wasm32", test))]
 mod route;
 #[cfg(target_arch = "wasm32")]
 mod shell;

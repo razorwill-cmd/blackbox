@@ -6,6 +6,13 @@
 //! GET /api/stats/sessions returns per-session totals without any bodies.
 //! GET /api/stats/usage returns totals by provider, model and time, for one
 //! session (?session=) or all of them, without any bodies.
+//! GET /api/snapshots lists recorded captures, newest first (?limit=, at most
+//! 1000). GET /api/snapshots/{id}/restore-preview reports what a full restore
+//! would change, without writing. POST /api/snapshots/{id}/restore restores a
+//! recorded snapshot, such as a safety snapshot to undo a rewind.
+//! GET /api/storage reports sizes and counts. GET /api/gc previews a garbage
+//! collection (?prune_older_than_days=); POST /api/gc runs it and requires
+//! `"confirm": true`.
 use axum::{
     Json, Router,
     extract::{Path, Query, Request, State},
@@ -15,8 +22,8 @@ use axum::{
     routing::{get, post},
 };
 use blackbox_core::{
-    Branch, Event, RecorderStatus, Session, SessionStats, SnapshotDiff, SnapshotManifest,
-    UsageStats,
+    Branch, Event, GcResult, PrivacyStatus, RecorderStatus, RestorePreview, Session, SessionStats,
+    SnapshotDiff, SnapshotManifest, SnapshotRecord, StorageStats, UsageStats,
 };
 use blackbox_store::Store;
 
@@ -35,6 +42,11 @@ pub fn routes(store: Store, token: ApiToken) -> Router {
         .route("/api/sessions/{id}/events", get(events).post(checkpoint))
         .route("/api/snapshots/{id}/diff", get(diff))
         .route("/api/sessions/{id}/rewind/{event_id}", post(rewind))
+        .route("/api/snapshots", get(snapshots))
+        .route("/api/snapshots/{id}/restore-preview", get(restore_preview))
+        .route("/api/snapshots/{id}/restore", post(restore))
+        .route("/api/storage", get(storage))
+        .route("/api/gc", get(gc_preview).post(gc_run))
         .route("/ws", get(crate::ws::upgrade))
         .route_layer(middleware::from_fn_with_state(
             token.clone(),
@@ -55,12 +67,16 @@ pub(crate) struct RecorderInfo {
     pub branch_id: i64,
     pub started_at_ms: i64,
     pub redact: bool,
+    /// The address the server listens on, when the caller reported it.
+    pub listen: Option<std::net::SocketAddr>,
+    pub store: Store,
 }
 
 /// `GET /api/recorder`: where the proxy records, its memory budget and what it dropped.
 pub(crate) fn recorder_routes(info: RecorderInfo, token: ApiToken) -> Router {
     Router::new()
         .route("/api/recorder", get(recorder_status))
+        .route("/api/privacy", get(privacy))
         .route_layer(middleware::from_fn_with_state(token, crate::auth::require))
         .with_state(info)
         .layer(middleware::from_fn(check_origin))
@@ -80,6 +96,16 @@ async fn recorder_status(State(info): State<RecorderInfo>) -> Json<RecorderStatu
         omitted_for_queue: budget.omitted_for_queue,
         rejected_uploads: budget.rejected_uploads,
     })
+}
+
+async fn privacy(State(info): State<RecorderInfo>) -> Result<Json<PrivacyStatus>, ApiError> {
+    Ok(Json(PrivacyStatus {
+        token_required: true,
+        listen: info.listen.map(|a| a.to_string()),
+        loopback_only: info.listen.map(|a| a.ip().is_loopback()),
+        redact: info.redact,
+        exclusions: info.store.exclusion_status().await?,
+    }))
 }
 
 // Browser POSTs can mutate the local filesystem, and WS bypasses browser CORS.
@@ -277,6 +303,132 @@ struct Restored {
     session_id: i64,
     event_id: i64,
     snapshot_id: String,
+}
+
+#[derive(Deserialize)]
+struct SnapshotsQuery {
+    limit: Option<u32>,
+}
+
+async fn snapshots(
+    State(store): State<Store>,
+    Query(query): Query<SnapshotsQuery>,
+) -> Result<Json<Vec<SnapshotRecord>>, ApiError> {
+    let limit = query.limit.unwrap_or(200);
+    if !(1..=1000).contains(&limit) {
+        return Err(ApiError::Client(
+            StatusCode::BAD_REQUEST,
+            "limit must be from 1 to 1000",
+        ));
+    }
+    Ok(Json(store.recent_captures(limit).await?))
+}
+
+/// Snapshot IDs in paths are full 64-character hashes.
+fn snapshot_id(id: &str) -> Result<(), ApiError> {
+    if id.len() == 64 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        Ok(())
+    } else {
+        Err(ApiError::Client(
+            StatusCode::BAD_REQUEST,
+            "snapshot ID must be 64 lowercase hex characters",
+        ))
+    }
+}
+
+async fn restore_preview(
+    State(store): State<Store>,
+    Path(id): Path<String>,
+) -> Result<Json<RestorePreview>, ApiError> {
+    snapshot_id(&id)?;
+    Ok(Json(store.restore_preview(&id).await?))
+}
+
+#[derive(Serialize)]
+struct SnapshotRestored {
+    snapshot_id: String,
+    safety_snapshot_id: String,
+}
+
+async fn restore(
+    State(store): State<Store>,
+    Path(id): Path<String>,
+) -> Result<Json<SnapshotRestored>, ApiError> {
+    snapshot_id(&id)?;
+    let safety = store.restore_snapshot(&id).await?;
+    Ok(Json(SnapshotRestored {
+        snapshot_id: id,
+        safety_snapshot_id: safety.snapshot_id,
+    }))
+}
+
+async fn storage(State(store): State<Store>) -> Result<Json<StorageStats>, ApiError> {
+    Ok(Json(store.storage_stats().await?))
+}
+
+#[derive(Deserialize)]
+struct GcQuery {
+    prune_older_than_days: Option<u32>,
+}
+
+#[derive(Deserialize)]
+struct GcRequest {
+    prune_older_than_days: Option<u32>,
+    #[serde(default)]
+    confirm: bool,
+}
+
+const MAX_PRUNE_DAYS: u32 = 36_500;
+
+async fn collect(store: &Store, days: Option<u32>, dry_run: bool) -> Result<GcResult, ApiError> {
+    let cutoff = match days {
+        None => None,
+        Some(days @ 1..=MAX_PRUNE_DAYS) => {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_millis() as i64);
+            Some(now - i64::from(days) * 86_400_000)
+        }
+        Some(_) => {
+            return Err(ApiError::Client(
+                StatusCode::BAD_REQUEST,
+                "prune_older_than_days must be from 1 to 36500",
+            ));
+        }
+    };
+    let report = store.collect_garbage(cutoff, dry_run).await?;
+    Ok(GcResult {
+        dry_run,
+        prune_older_than_days: days,
+        captures_removed: report.captures_removed,
+        snapshots_removed: report.snapshots_removed,
+        objects_removed: report.objects_removed,
+        bytes_freed: report.bytes_freed,
+    })
+}
+
+async fn gc_preview(
+    State(store): State<Store>,
+    Query(query): Query<GcQuery>,
+) -> Result<Json<GcResult>, ApiError> {
+    Ok(Json(
+        collect(&store, query.prune_older_than_days, true).await?,
+    ))
+}
+
+async fn gc_run(
+    State(store): State<Store>,
+    Json(request): Json<GcRequest>,
+) -> Result<Json<GcResult>, ApiError> {
+    if !request.confirm {
+        return Err(ApiError::Client(
+            StatusCode::BAD_REQUEST,
+            "deleting needs \"confirm\": true",
+        ));
+    }
+    Ok(Json(
+        collect(&store, request.prune_older_than_days, false).await?,
+    ))
 }
 
 async fn rewind(

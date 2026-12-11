@@ -808,3 +808,224 @@ async fn recorder_status_names_the_recording_session() {
         .unwrap();
     assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
 }
+
+#[tokio::test]
+async fn restore_preview_lists_changes_and_protected_paths_without_writing() {
+    use blackbox_core::RestorePreview;
+    let app = App::new().await;
+    let root = app.root.path();
+    fs::write(root.join("a.txt"), "one").unwrap();
+    fs::write(root.join("c.txt"), "gone soon").unwrap();
+    fs::write(root.join("keep.txt"), "then").unwrap();
+    let event = app.checkpoint().await;
+    let id = event.snapshot_id.unwrap();
+    fs::write(root.join("a.txt"), "two").unwrap();
+    fs::write(root.join("b.txt"), "new").unwrap();
+    fs::remove_file(root.join("c.txt")).unwrap();
+    fs::write(root.join("keep.txt"), "now").unwrap();
+    fs::write(root.join(".blackboxignore"), "keep.txt\n").unwrap();
+    let captures = app.store.recent_captures(100).await.unwrap().len();
+
+    let preview: RestorePreview = app
+        .get(&format!("/api/snapshots/{id}/restore-preview"))
+        .await;
+    let changes: Vec<_> = preview
+        .changes
+        .iter()
+        .map(|c| (c.path.as_str(), c.change))
+        .collect();
+    assert_eq!(
+        changes,
+        [
+            (".blackboxignore", ChangeKind::Deleted),
+            ("a.txt", ChangeKind::Modified),
+            ("b.txt", ChangeKind::Deleted),
+            ("c.txt", ChangeKind::Added),
+        ]
+    );
+    assert_eq!(preview.protected, ["keep.txt"]);
+    assert_eq!(preview.snapshot_id, id);
+    // Nothing was restored or recorded.
+    assert_eq!(fs::read_to_string(root.join("a.txt")).unwrap(), "two");
+    assert_eq!(fs::read_to_string(root.join("keep.txt")).unwrap(), "now");
+    assert!(!root.join("c.txt").exists());
+    assert_eq!(
+        app.store.recent_captures(100).await.unwrap().len(),
+        captures
+    );
+
+    let status = |path: String| {
+        let request = app.client.get(format!("{}{path}", app.url));
+        async move { request.send().await.unwrap().status() }
+    };
+    assert_eq!(
+        status("/api/snapshots/zz/restore-preview".into()).await,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        status(format!("/api/snapshots/{}/restore-preview", "0".repeat(64))).await,
+        StatusCode::NOT_FOUND
+    );
+    let anonymous = Client::new()
+        .get(format!("{}/api/snapshots/{id}/restore-preview", app.url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn restoring_the_safety_snapshot_undoes_a_rewind() {
+    use blackbox_core::SnapshotRecord;
+    let app = App::new().await;
+    let root = app.root.path();
+    fs::write(root.join("a.txt"), "checkpointed").unwrap();
+    let event = app.checkpoint().await;
+    fs::write(root.join("a.txt"), "later edit").unwrap();
+    let rewound: Value = app
+        .rewind(app.session.id, event.id)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        fs::read_to_string(root.join("a.txt")).unwrap(),
+        "checkpointed"
+    );
+    let safety = rewound["safety_snapshot_id"].as_str().unwrap();
+
+    let undo: Value = app
+        .client
+        .post(format!("{}/api/snapshots/{safety}/restore", app.url))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        fs::read_to_string(root.join("a.txt")).unwrap(),
+        "later edit"
+    );
+    assert_eq!(undo["snapshot_id"], safety);
+    // The undo saved the rewound workspace in turn.
+    let captures: Vec<SnapshotRecord> = app.get("/api/snapshots?limit=1").await;
+    assert_eq!(captures.len(), 1);
+    assert_eq!(captures[0].label, "pre_rewind_safety");
+    assert_eq!(captures[0].snapshot_id, undo["safety_snapshot_id"]);
+
+    let bad = app
+        .client
+        .get(format!("{}/api/snapshots?limit=0", app.url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+    let anonymous = Client::new()
+        .post(format!("{}/api/snapshots/{safety}/restore", app.url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn storage_stats_and_gc_preview_then_delete_only_when_confirmed() {
+    use blackbox_core::{GcResult, StorageStats};
+    let app = App::new().await;
+    let root = app.root.path();
+    fs::write(root.join("a.txt"), "kept").unwrap();
+    app.checkpoint().await;
+    app.checkpoint().await;
+    let stray = root.join(".blackbox/objects").join("ab".repeat(32));
+    fs::write(&stray, b"unreferenced").unwrap();
+
+    let stats: StorageStats = app.get("/api/storage").await;
+    assert_eq!(stats.captures, 2);
+    assert_eq!(stats.snapshots, 1, "identical checkpoints share a manifest");
+    assert_eq!(stats.timeline_snapshots, 1);
+    assert_eq!(stats.safety_captures, 0);
+    assert_eq!(stats.objects, 2);
+    assert!(stats.database_bytes > 0 && stats.object_bytes > 0);
+    assert!(stats.oldest_capture_ms.is_some());
+
+    let preview: GcResult = app.get("/api/gc").await;
+    assert!(preview.dry_run);
+    assert_eq!((preview.objects_removed, preview.bytes_freed), (1, 12));
+    assert!(stray.exists(), "a preview deletes nothing");
+
+    let post = |body: Value| {
+        let request = app.client.post(format!("{}/api/gc", app.url)).json(&body);
+        async move { request.send().await.unwrap() }
+    };
+    assert_eq!(post(json!({})).await.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        post(json!({"confirm": true, "prune_older_than_days": 0}))
+            .await
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert!(stray.exists());
+    let done: GcResult = post(json!({"confirm": true, "prune_older_than_days": 30}))
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert!(!done.dry_run);
+    assert_eq!(done.prune_older_than_days, Some(30));
+    assert_eq!((done.objects_removed, done.captures_removed), (1, 0));
+    assert!(!stray.exists());
+    let after: StorageStats = app.get("/api/storage").await;
+    assert_eq!((after.captures, after.objects), (2, 1));
+
+    let anonymous = Client::new()
+        .post(format!("{}/api/gc", app.url))
+        .json(&json!({"confirm": true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn privacy_status_reports_masking_and_exclusions() {
+    use blackbox_core::PrivacyStatus;
+    let app = App::new().await;
+    let status: PrivacyStatus = app.get("/api/privacy").await;
+    assert!(status.token_required && status.redact);
+    assert_eq!(
+        status.listen, None,
+        "this test router was not told its address"
+    );
+    assert!(status.exclusions.defaults.iter().any(|d| d == ".env"));
+    assert!(!status.exclusions.ignore_file);
+    assert_eq!(status.exclusions.error, None);
+
+    fs::write(
+        app.root.path().join(".blackboxignore"),
+        "# local data\nbuild-cache/\n\n!tests/fixtures/test.pem\n",
+    )
+    .unwrap();
+    let status: PrivacyStatus = app.get("/api/privacy").await;
+    assert!(status.exclusions.ignore_file);
+    assert_eq!(
+        status.exclusions.rules,
+        ["build-cache/", "!tests/fixtures/test.pem"]
+    );
+
+    fs::remove_file(app.root.path().join(".blackboxignore")).unwrap();
+    fs::create_dir(app.root.path().join(".blackboxignore")).unwrap();
+    let status: PrivacyStatus = app.get("/api/privacy").await;
+    assert!(status.exclusions.error.is_some());
+
+    let anonymous = Client::new()
+        .get(format!("{}/api/privacy", app.url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
+}

@@ -72,6 +72,9 @@ pub fn Shell(recorder: Recorder) -> impl IntoView {
                     Page::Timeline => view!{<pages::TimelinePage recorder/>}.into_any(),
                     Page::Usage => view!{<pages::Usage recorder/>}.into_any(),
                     Page::Recorder => view!{<pages::RecorderHealth recorder/>}.into_any(),
+                    Page::Checkpoints => view!{<pages::Checkpoints recorder/>}.into_any(),
+                    Page::Privacy => view!{<pages::Privacy/>}.into_any(),
+                    Page::Storage => view!{<pages::Storage/>}.into_any(),
                     Page::About => view!{<pages::About/>}.into_any(),
                 }}
             </main>

@@ -7,7 +7,8 @@ use std::{
 };
 
 use blackbox_core::{
-    ChangeKind, Event, FileDiff, PRE_REWIND_SAFETY, SnapshotEntry, SnapshotManifest, SnapshotRecord,
+    ChangeKind, Event, FileDiff, PRE_REWIND_SAFETY, RestoreChange, RestorePreview, SnapshotEntry,
+    SnapshotManifest, SnapshotRecord, StorageStats,
 };
 use ignore::{WalkBuilder, gitignore::Gitignore};
 use tempfile::{NamedTempFile, TempDir};
@@ -170,6 +171,102 @@ fn sweep(
 }
 
 impl Store {
+    /// What a full restore of `id` would change in the workspace now, without
+    /// writing anything. Paths the current exclusions protect are listed apart:
+    /// a restore leaves them as they are.
+    pub async fn restore_preview(&self, id: &str) -> Result<RestorePreview> {
+        let mut target = self.load_snapshot(id).await?;
+        let ws = Workspace::open(self.project_root()).await?;
+        let mut protected = Vec::new();
+        target.entries.retain(|key, entry| {
+            let is_dir = matches!(entry, SnapshotEntry::Directory);
+            let keep = !exclude::excluded(&ws.policy, Path::new(key), is_dir);
+            if !keep {
+                protected.push(key.clone());
+            }
+            keep
+        });
+        let current = tokio::task::spawn_blocking(move || walk_manifest(&ws, None)).await??;
+        let mut preview = RestorePreview {
+            snapshot_id: id.to_owned(),
+            protected,
+            ..RestorePreview::default()
+        };
+        let keys: std::collections::BTreeSet<&String> = target
+            .entries
+            .keys()
+            .chain(current.entries.keys())
+            .collect();
+        for path in keys {
+            let change = match (current.entries.get(path), target.entries.get(path)) {
+                (None, Some(_)) => ChangeKind::Added,
+                (Some(_), None) => ChangeKind::Deleted,
+                (Some(now), Some(then)) if now != then => ChangeKind::Modified,
+                _ => {
+                    preview.unchanged += 1;
+                    continue;
+                }
+            };
+            preview.changes.push(RestoreChange {
+                path: path.clone(),
+                change,
+            });
+        }
+        Ok(preview)
+    }
+
+    /// Restore every unprotected path to a recorded snapshot, after saving the
+    /// current workspace as a `pre_rewind_safety` capture.
+    pub async fn restore_snapshot(&self, id: &str) -> Result<SnapshotRecord> {
+        let manifest = self.load_snapshot(id).await?;
+        self.restore_workspace(&manifest, None).await
+    }
+
+    /// Sizes and counts of the project's stored history.
+    pub async fn storage_stats(&self) -> Result<StorageStats> {
+        let mut stats = self.capture_counts().await?;
+        let state = self.project_root().join(".blackbox");
+        let (database_bytes, objects, object_bytes) =
+            tokio::task::spawn_blocking(move || -> Result<(u64, u64, u64)> {
+                let mut database = 0;
+                for name in [
+                    "history.sqlite3",
+                    "history.sqlite3-wal",
+                    "history.sqlite3-shm",
+                ] {
+                    match fs::metadata(state.join(name)) {
+                        Ok(meta) => database += meta.len(),
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                        Err(e) => return Err(e.into()),
+                    }
+                }
+                let (mut count, mut bytes) = (0, 0);
+                match fs::read_dir(state.join("objects")) {
+                    Ok(entries) => {
+                        for entry in entries {
+                            let entry = entry?;
+                            let blob = entry.file_name().to_str().is_some_and(|n| {
+                                n.len() == 64 && n.bytes().all(|b| b.is_ascii_hexdigit())
+                            });
+                            let meta = entry.metadata()?;
+                            if blob && meta.is_file() {
+                                count += 1;
+                                bytes += meta.len();
+                            }
+                        }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e.into()),
+                }
+                Ok((database, count, bytes))
+            })
+            .await??;
+        stats.database_bytes = database_bytes;
+        stats.objects = objects;
+        stats.object_bytes = object_bytes;
+        Ok(stats)
+    }
+
     pub async fn snapshot_workspace(&self) -> Result<SnapshotManifest> {
         let (_lock, manifest) = capture_locked(self.project_root()).await?;
         self.record_capture(&manifest, "checkpoint").await?;
@@ -231,13 +328,22 @@ async fn capture_locked(root: &Path) -> Result<(Workspace, SnapshotManifest)> {
 }
 
 fn capture(ws: &Workspace) -> Result<SnapshotManifest> {
+    walk_manifest(ws, Some(&ws.objects))
+}
+
+/// Describe the workspace as `capture` would, hashing file contents without
+/// storing them. With `objects`, new contents are written as blobs.
+fn walk_manifest(ws: &Workspace, objects: Option<&Path>) -> Result<SnapshotManifest> {
     let mut manifest = SnapshotManifest::default();
     for (relative, kind) in ws.visible()? {
         let path = ws.root.join(&relative);
         let entry = if kind.is_dir() {
             SnapshotEntry::Directory
         } else if kind.is_file() {
-            capture_file(&path, &ws.objects)?
+            match objects {
+                Some(objects) => capture_file(&path, objects)?,
+                None => hash_file(&path)?,
+            }
         } else if kind.is_symlink() {
             SnapshotEntry::Symlink {
                 target: utf8(&fs::read_link(&path)?)?.to_owned(),
@@ -257,6 +363,24 @@ fn capture(ws: &Workspace) -> Result<SnapshotManifest> {
 fn utf8(path: &Path) -> Result<&str> {
     path.to_str()
         .ok_or_else(|| Error::Invalid(format!("non-UTF-8 path: {path:?}")))
+}
+
+fn hash_file(path: &Path) -> Result<SnapshotEntry> {
+    let mut input = File::open(path)?;
+    #[cfg(unix)]
+    let mode = {
+        use std::os::unix::fs::PermissionsExt;
+        Some(input.metadata()?.permissions().mode() & 0o777)
+    };
+    #[cfg(not(unix))]
+    let mode = None;
+    let size = input.metadata()?.len();
+    let hash = blake3::Hasher::new()
+        .update_reader(&mut input)?
+        .finalize()
+        .to_hex()
+        .to_string();
+    Ok(SnapshotEntry::File { hash, size, mode })
 }
 
 fn capture_file(path: &Path, objects: &Path) -> Result<SnapshotEntry> {

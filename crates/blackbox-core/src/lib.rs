@@ -274,6 +274,86 @@ pub fn bucket_size(span_ms: i64) -> i64 {
         .unwrap_or(BUCKET_SIZES[BUCKET_SIZES.len() - 1])
 }
 
+/// One path a restore would change.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RestoreChange {
+    pub path: String,
+    /// What the restore does to the path: adds it back, deletes it, or
+    /// replaces its contents or metadata.
+    pub change: ChangeKind,
+}
+
+/// `GET /api/snapshots/{id}/restore-preview`: what restoring the snapshot
+/// would change in the workspace now. Computed without writing anything.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RestorePreview {
+    pub snapshot_id: String,
+    pub changes: Vec<RestoreChange>,
+    /// Paths in the snapshot that the current exclusions protect. A restore
+    /// leaves them exactly as they are now.
+    pub protected: Vec<String>,
+    /// Paths that already match the snapshot.
+    pub unchanged: u64,
+}
+
+/// `GET /api/storage`: what the project's history occupies on disk.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StorageStats {
+    /// The SQLite database with its write-ahead log.
+    pub database_bytes: u64,
+    /// Compressed, content-addressed file contents.
+    pub objects: u64,
+    pub object_bytes: u64,
+    /// Distinct workspace manifests.
+    pub snapshots: u64,
+    /// Every recorded capture, including repeats of an identical manifest.
+    pub captures: u64,
+    /// Captures labelled `pre_rewind_safety`.
+    pub safety_captures: u64,
+    /// Distinct snapshots that timeline events reference. Garbage collection
+    /// always keeps these.
+    pub timeline_snapshots: u64,
+    pub oldest_capture_ms: Option<i64>,
+}
+
+/// What a garbage collection removed, or would remove when `dry_run`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GcResult {
+    pub dry_run: bool,
+    pub prune_older_than_days: Option<u32>,
+    pub captures_removed: u64,
+    pub snapshots_removed: u64,
+    pub objects_removed: u64,
+    pub bytes_freed: u64,
+}
+
+/// The snapshot exclusions in effect.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExclusionStatus {
+    /// Built-in patterns for common credential files.
+    pub defaults: Vec<String>,
+    /// Whether the project has a root `.blackboxignore`.
+    pub ignore_file: bool,
+    /// Its pattern lines, without blanks and comments.
+    pub rules: Vec<String>,
+    /// Why the file cannot be used; checkpoints fail until it is fixed.
+    pub error: Option<String>,
+}
+
+/// `GET /api/privacy`: the protections this recorder actually applies.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrivacyStatus {
+    /// The history API and live feed always require the project's token.
+    pub token_required: bool,
+    /// The address the server listens on, when it reported one.
+    pub listen: Option<String>,
+    /// Whether that address is reachable only from this machine.
+    pub loopback_only: Option<bool>,
+    /// Whether known credential formats are masked before storage.
+    pub redact: bool,
+    pub exclusions: ExclusionStatus,
+}
+
 /// `GET /api/recorder`: what this recorder is writing to and its memory
 /// accounting. Reserved bytes are the recorder's own accounting of body
 /// memory, not the process's resident memory.

@@ -44,13 +44,8 @@ fn now_ms() -> i64 {
     js_sys::Date::now() as i64
 }
 
-/// Bytes in the largest unit that keeps the figure at least 1.
 fn mib(bytes: u64) -> String {
-    match bytes {
-        0..1024 => format!("{bytes} B"),
-        1024..1_048_576 => format!("{:.1} KiB", bytes as f64 / 1024.0),
-        _ => format!("{:.1} MiB", bytes as f64 / 1_048_576.0),
-    }
+    crate::format::bytes(bytes)
 }
 
 fn duration(ms: i64) -> String {

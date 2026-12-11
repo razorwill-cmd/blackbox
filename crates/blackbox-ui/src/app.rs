@@ -18,7 +18,7 @@ pub fn event_type(event: &Event) -> &'static str {
     }
 }
 
-pub use crate::format::{bounded, count, date_time, dollars, time};
+pub use crate::format::{bounded, bytes, count, date_time, dollars, short, time};
 
 // Small, single-stroke interface symbols share the same 24-unit view box.
 #[component]
@@ -34,6 +34,11 @@ pub fn Icon(name: &'static str) -> impl IntoView {
         "code" => "M8 6 2 12l6 6 M16 6l6 6-6 6 M14 4l-4 16",
         "diff" => "M6 3h9l4 4v14H6Z M14 3v5h5 M8 12h5 M10.5 9.5v5 M9 17h6",
         "rewind" => "M4 7v5h5 M4 12a8 8 0 1 1 2 5",
+        "shield" => "M12 3 4 6v6c0 5 3.5 8 8 9 4.5-1 8-4 8-9V6Z M9 12l2 2 4-4",
+        "disk" => {
+            "M4 6c0-1.7 3.6-3 8-3s8 1.3 8 3-3.6 3-8 3-8-1.3-8-3Z M4 6v12c0 1.7 3.6 3 8 3s8-1.3 8-3V6 M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3"
+        }
+        "undo" => "M9 14 4 9l5-5 M4 9h11a5 5 0 0 1 0 10h-3",
         "folder" => "M3 6h6l2 2h10v12H3Z",
         "follow" => "M5 5l10 7-10 7z M18 5v14",
         "prev" => "M15 5l-7 7 7 7",

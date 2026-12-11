@@ -129,14 +129,15 @@ async fn main() -> Result<()> {
                 llama: &settings.upstreams.llama,
             })?
             .with_memory_budget(settings.memory_budget_mib << 20);
+            let listener =
+                tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await?;
+            let proxy = proxy.with_listen_address(listener.local_addr()?);
             let proxy = if settings.redact {
                 proxy
             } else {
                 tracing::warn!("credential masking is off; bodies are stored exactly as sent");
                 proxy.without_redaction()
             };
-            let listener =
-                tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await?;
             let store = blackbox_store::Store::open(&project).await?;
             let token = blackbox_proxy::ApiToken::load_or_create(&project)
                 .context("could not read or create the API token")?;

@@ -114,6 +114,7 @@ pub struct RecordingProxy {
     finalizing: Arc<Semaphore>,
     budget: Budget,
     redact: bool,
+    listen: Option<std::net::SocketAddr>,
 }
 
 /// Captured bodies are parsed and persisted at most this many at a time.
@@ -157,6 +158,7 @@ impl RecordingProxy {
             finalizing: Arc::new(Semaphore::new(FINALIZERS)),
             budget: Budget::new(DEFAULT_MEMORY_BUDGET),
             redact: true,
+            listen: None,
         })
     }
 
@@ -170,6 +172,12 @@ impl RecordingProxy {
     /// Store bodies and URLs exactly as sent instead of masking credentials.
     pub fn without_redaction(mut self) -> Self {
         self.redact = false;
+        self
+    }
+
+    /// Report the address the server listens on at `/api/privacy`.
+    pub fn with_listen_address(mut self, address: std::net::SocketAddr) -> Self {
+        self.listen = Some(address);
         self
     }
 
@@ -188,6 +196,8 @@ impl RecordingProxy {
                     .duration_since(std::time::UNIX_EPOCH)
                     .map_or(0, |d| d.as_millis() as i64),
                 redact: self.redact,
+                listen: self.listen,
+                store: store.clone(),
             },
             token.clone(),
         ));

@@ -9,20 +9,28 @@ use std::{
 use blackbox_core::{
     ChangeKind, Event, FileDiff, PRE_REWIND_SAFETY, SnapshotEntry, SnapshotManifest, SnapshotRecord,
 };
-use ignore::WalkBuilder;
+use ignore::{WalkBuilder, gitignore::Gitignore};
 use tempfile::{NamedTempFile, TempDir};
 
-use crate::{Error, Result, Store, checked_dir, exclusive_lock, local_dir, state_dir};
+use crate::{Error, Result, Store, checked_dir, exclude, exclusive_lock, local_dir, state_dir};
 
 struct Workspace {
     root: PathBuf,
     state: PathBuf,
     objects: PathBuf,
+    /// Exclusions read once, before any change, and used for the whole
+    /// operation, even if a restore rewrites `.blackboxignore`.
+    policy: Gitignore,
     _lock: File,
 }
 
 impl Workspace {
     async fn open(root: &Path) -> Result<Self> {
+        Self::open_with(root, true).await
+    }
+
+    /// `exclusions: false` is for operations that never walk the workspace.
+    async fn open_with(root: &Path, exclusions: bool) -> Result<Self> {
         let root = root.to_owned();
         let (root, state, objects) = tokio::task::spawn_blocking(move || -> Result<_> {
             let root = root.canonicalize()?;
@@ -32,10 +40,18 @@ impl Workspace {
         })
         .await??;
         let lock = exclusive_lock(state.join("workspace.lock")).await?;
+        // Read under the lock, so a concurrent restore cannot swap it mid-read.
+        let policy = if exclusions {
+            let root = root.clone();
+            tokio::task::spawn_blocking(move || exclude::policy(&root)).await??
+        } else {
+            Gitignore::empty()
+        };
         Ok(Self {
             root,
             state,
             objects,
+            policy,
             _lock: lock,
         })
     }
@@ -49,7 +65,18 @@ impl Workspace {
             .git_global(false)
             .ignore(false)
             .follow_links(false)
-            .filter_entry(|e| e.depth() == 0 || !reserved(e.file_name()))
+            .filter_entry({
+                let (root, policy) = (self.root.clone(), self.policy.clone());
+                move |e| {
+                    let Ok(relative) = e.path().strip_prefix(&root) else {
+                        return false;
+                    };
+                    let is_dir = e.file_type().is_some_and(|t| t.is_dir());
+                    e.depth() == 0
+                        || !(reserved(e.file_name())
+                            || exclude::excluded(&policy, relative, is_dir))
+                }
+            })
             .build();
         for entry in walk {
             let entry = entry?;
@@ -98,7 +125,7 @@ impl Store {
         captures_before_ms: Option<i64>,
         dry_run: bool,
     ) -> Result<GcReport> {
-        let ws = Workspace::open(self.project_root()).await?;
+        let ws = Workspace::open_with(self.project_root(), false).await?;
         let (captures_removed, snapshots_removed, reachable) =
             self.prune_snapshots(captures_before_ms, dry_run).await?;
         let (objects_removed, bytes_freed) =
@@ -542,6 +569,12 @@ fn restore_locked(
     safety: &SnapshotManifest,
     scope: Option<&[PathBuf]>,
 ) -> Result<()> {
+    // Excluded paths are protected: never written, replaced or deleted, even
+    // when an older snapshot captured them before they were excluded.
+    manifest.entries.retain(|key, entry| {
+        let is_dir = matches!(entry, SnapshotEntry::Directory);
+        !exclude::excluded(&ws.policy, Path::new(key), is_dir)
+    });
     if let Some(paths) = scope {
         manifest.entries.retain(|key, entry| {
             let path = Path::new(key);

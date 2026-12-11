@@ -1,5 +1,6 @@
 //! Project-local SQLite history and compressed, content-addressed workspace snapshots.
 mod db;
+mod exclude;
 mod snapshot;
 
 use std::{
@@ -8,6 +9,7 @@ use std::{
 };
 
 pub use db::{Store, StoreChange};
+pub use exclude::{DEFAULT_EXCLUSIONS, IGNORE_FILE};
 pub use snapshot::{GcReport, diff_manifests, restore_workspace, snapshot_workspace};
 
 #[derive(Debug, thiserror::Error)]

@@ -121,6 +121,24 @@ Snapshots share file contents, but every recorded version stays in `.blackbox/ob
 
 `snapshot_workspace(root).await` stores a deterministic manifest and compressed, content-addressed objects. The walker includes dotfiles and empty directories, honors project .gitignore rules, and excludes Git and Blackbox metadata. Paths and link targets use UTF-8. Unix snapshots preserve file rwx bits and symbolic links.
 
+### Keep secrets out of snapshots
+
+Snapshots never capture common credential files: `.env` and `.env.*` (except `.env.example`, `.env.sample` and `.env.template`), `.ssh/`, `.aws/`, `.gnupg/`, `.netrc`, `.pypirc`, `*.pem`, `*.key`, `*.p12`, `*.pfx`, `id_rsa`, `id_ecdsa`, `id_ed25519`, `credentials.json` and `secrets.json`. The list matches by name anywhere in the project. It is a safety net, not a secret detector, so it will not catch a token pasted into ordinary source.
+
+Add a `.blackboxignore` file at the project root, in `.gitignore` syntax, to exclude more paths or to bring a default back with a negation:
+
+```gitignore
+# Exclude local data
+build-cache/
+*.sqlite
+# Capture this public test certificate after all
+!tests/fixtures/test.pem
+```
+
+Only the root `.blackboxignore` is read. If it contains an invalid pattern, or is not a regular file, checkpoints fail with an error instead of guessing; a pre-tool checkpoint failure blocks the inference request it protects. `.git` and `.blackbox` stay excluded whatever the file says.
+
+Excluded paths are protected, not deleted. A rewind never writes, replaces or deletes them, even when an older snapshot captured them before you excluded them; the rules in effect when the rewind starts apply throughout. If a snapshot needs to put a file where an excluded path's parent directory now is, the rewind fails and rolls back. Blackbox cannot recover excluded files, and snapshots taken before you excluded a file still contain it. To remove those, prune them with `blackbox gc --prune-older-than`, which only drops captures that no timeline event references.
+
 `restore_workspace(root, &manifest, only_files).await` returns a `SnapshotRecord` for the complete pre-rewind workspace. The store verifies the recovery blobs and commits the manifest with the label `pre_rewind_safety` before changing project files. Use `Store::snapshot_history` to find the receipt after restart and `load_snapshot(&receipt.snapshot_id)` to retrieve its manifest. Identical snapshots reuse blobs and manifests but retain separate capture receipts.
 
 Pass `None` for a full rewind or `Some(&[PathBuf])` for selected relative paths. A directory selects its subtree. Unselected ancestors may be created to reach a selected path. An existing file or symlink blocking an unselected ancestor causes the rewind to fail. Ignored paths that would be overwritten also block the rewind.

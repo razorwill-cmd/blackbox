@@ -167,7 +167,8 @@ pub fn Sessions(recorder: Recorder) -> impl IntoView {
                         let num = move |f: fn(&SessionStats) -> String| s.as_ref().map(f).unwrap_or_else(|| "…".into());
                         view!{<tr class:current=move || recorder.session.get() == Some(id)>
                             <td><button class="link-button" on:click=move |_| open(id)
-                                aria-current=move || (recorder.session.get() == Some(id)).then_some("true")>{row.session.name.clone()}</button></td>
+                                aria-current=move || (recorder.session.get() == Some(id)).then_some("true")>{row.session.name.clone()}</button>
+                                {move || (recorder.recording.get() == Some(id)).then(|| view!{<span class="tag live" title="The proxy is recording into this session">"Recording"</span>})}</td>
                             <td class="num mono">{format!("#{id}")}</td>
                             <td class="mono">{date_time(row.session.created_at_ms)}</td>
                             <td class="num mono">{num(|s| count(s.events))}</td>

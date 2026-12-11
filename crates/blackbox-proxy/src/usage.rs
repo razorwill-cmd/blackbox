@@ -9,8 +9,10 @@ struct Counts {
     provider: Option<Provider>,
     input: Option<u64>,
     output: Option<u64>,
-    cache_read: u64,
-    cache_creation: u64,
+    /// Cache fields are None until the provider reports them, so an absent
+    /// count is never shown as zero.
+    cache_read: Option<u64>,
+    cache_creation: Option<u64>,
     cache_creation_1h: u64,
     model: Option<String>,
     fast: bool,
@@ -58,9 +60,8 @@ impl Counts {
             .or_else(|| count("completion_tokens"))
             .or(self.output);
         if matches!(provider, Provider::Anthropic | Provider::Llama) {
-            self.cache_creation =
-                count("cache_creation_input_tokens").unwrap_or(self.cache_creation);
-            self.cache_read = count("cache_read_input_tokens").unwrap_or(self.cache_read);
+            self.cache_creation = count("cache_creation_input_tokens").or(self.cache_creation);
+            self.cache_read = count("cache_read_input_tokens").or(self.cache_read);
             if let Some(split) = usage.get("cache_creation") {
                 self.cache_creation_1h = split
                     .get("ephemeral_1h_input_tokens")
@@ -70,6 +71,13 @@ impl Counts {
             if let Some(speed) = usage.get("speed").and_then(Value::as_str) {
                 self.fast = speed == "fast";
             }
+        } else if let Some(cached) = usage
+            .pointer("/prompt_tokens_details/cached_tokens")
+            .or_else(|| usage.pointer("/input_tokens_details/cached_tokens"))
+            .and_then(Value::as_u64)
+        {
+            // OpenAI counts cached tokens inside the input total already.
+            self.cache_read = Some(cached);
         }
     }
 
@@ -80,14 +88,15 @@ impl Counts {
             // OpenAI-compatible upstreams have no price table here.
             Provider::OpenAi => None,
             Provider::Anthropic => {
-                let write_1h = self.cache_creation_1h.min(self.cache_creation);
+                let creation = self.cache_creation.unwrap_or(0);
+                let write_1h = self.cache_creation_1h.min(creation);
                 pricing::estimate(
                     self.model.as_deref()?,
                     self.fast,
                     &Tokens {
                         uncached_input: input,
-                        cache_read: self.cache_read,
-                        cache_write_5m: self.cache_creation - write_1h,
+                        cache_read: self.cache_read.unwrap_or(0),
+                        cache_write_5m: creation - write_1h,
                         cache_write_1h: write_1h,
                         output,
                     },
@@ -98,12 +107,21 @@ impl Counts {
 
     fn finish(self) -> Option<TokenUsage> {
         let (input, output) = (self.input?, self.output?);
+        // OpenAI's cached tokens are already inside its input count.
+        let separate = !matches!(self.provider, Some(Provider::OpenAi));
+        let extra = if separate {
+            self.cache_read
+                .unwrap_or(0)
+                .checked_add(self.cache_creation.unwrap_or(0))?
+        } else {
+            0
+        };
         Some(TokenUsage {
-            input_tokens: input
-                .checked_add(self.cache_read)?
-                .checked_add(self.cache_creation)?,
+            input_tokens: input.checked_add(extra)?,
             output_tokens: output,
             cost_usd_micros: self.cost(input, output),
+            cache_read_tokens: self.cache_read,
+            cache_write_tokens: self.cache_creation,
         })
     }
 }
@@ -152,7 +170,7 @@ mod tests {
             Some(TokenUsage {
                 input_tokens: 27,
                 output_tokens: 8,
-                cost_usd_micros: None,
+                ..Default::default()
             })
         );
     }
@@ -175,6 +193,8 @@ mod tests {
                 input_tokens: 104_000,
                 output_tokens: 500,
                 cost_usd_micros: Some(52_000),
+                cache_read_tokens: Some(100_000),
+                cache_write_tokens: Some(3000),
             })
         );
     }
@@ -198,6 +218,43 @@ mod tests {
         assert_eq!(
             from_json(Provider::Llama, &body).unwrap().cost_usd_micros,
             Some(0)
+        );
+    }
+
+    #[test]
+    fn cache_counts_are_unknown_unless_reported() {
+        let body = serde_json::json!({"model":"claude-opus-5-5","usage":{"input_tokens":5,"output_tokens":2}});
+        let usage = from_json(Provider::Anthropic, &body).unwrap();
+        assert_eq!(
+            (usage.cache_read_tokens, usage.cache_write_tokens),
+            (None, None)
+        );
+        let body = serde_json::json!({"model":"claude-opus-5-5","usage":{"input_tokens":5,"output_tokens":2,
+            "cache_read_input_tokens":0,"cache_creation_input_tokens":0}});
+        let usage = from_json(Provider::Anthropic, &body).unwrap();
+        assert_eq!(
+            (usage.cache_read_tokens, usage.cache_write_tokens),
+            (Some(0), Some(0))
+        );
+        // OpenAI's cached tokens are reported inside the prompt count.
+        let body = serde_json::json!({"usage":{"prompt_tokens":50,"completion_tokens":2,
+            "prompt_tokens_details":{"cached_tokens":40}}});
+        let usage = from_json(Provider::OpenAi, &body).unwrap();
+        assert_eq!(
+            (
+                usage.input_tokens,
+                usage.cache_read_tokens,
+                usage.cache_write_tokens
+            ),
+            (50, Some(40), None)
+        );
+        let body = serde_json::json!({"response":{"usage":{"input_tokens":30,"output_tokens":2,
+            "input_tokens_details":{"cached_tokens":10}}}});
+        assert_eq!(
+            from_json(Provider::OpenAi, &body)
+                .unwrap()
+                .cache_read_tokens,
+            Some(10)
         );
     }
 

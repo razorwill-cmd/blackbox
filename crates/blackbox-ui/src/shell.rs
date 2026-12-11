@@ -70,6 +70,8 @@ pub fn Shell(recorder: Recorder) -> impl IntoView {
                     Page::Overview => view!{<pages::Overview recorder/>}.into_any(),
                     Page::Sessions => view!{<pages::Sessions recorder/>}.into_any(),
                     Page::Timeline => view!{<pages::TimelinePage recorder/>}.into_any(),
+                    Page::Usage => view!{<pages::Usage recorder/>}.into_any(),
+                    Page::Recorder => view!{<pages::RecorderHealth recorder/>}.into_any(),
                     Page::About => view!{<pages::About/>}.into_any(),
                 }}
             </main>
@@ -147,7 +149,8 @@ fn Toolbar(recorder: Recorder, drawer: RwSignal<bool>) -> impl IntoView {
                         } else {
                             recorder.sessions.with(|sessions| sessions.values().rev().map(|session| {
                                 let id = session.id;
-                                view!{<option value=id selected=move || recorder.session.get() == Some(id)>{format!("{} · #{id}", session.name)}</option>}
+                                let name = session.name.clone();
+                                view!{<option value=id selected=move || recorder.session.get() == Some(id)>{move || format!("{name} · #{id}{}", if recorder.recording.get() == Some(id) { " · recording" } else { "" })}</option>}
                             }).collect_view()).into_any()
                         }}
                     </select>

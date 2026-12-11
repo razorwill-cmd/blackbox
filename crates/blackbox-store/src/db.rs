@@ -7,7 +7,8 @@ use tokio::sync::broadcast;
 
 use blackbox_core::{
     Branch, Event, EventKind, HttpMetadata, Session, SessionStats, SnapshotManifest,
-    SnapshotRecord, WsMessage, expects_usage,
+    SnapshotRecord, UsageBucket, UsageGroup, UsageStats, UsageTotals, WsMessage, bucket_size,
+    expects_usage,
 };
 use sqlx::{
     Row, SqlitePool,
@@ -392,6 +393,150 @@ impl Store {
 
     /// Per-session totals. Only small fields are extracted in SQL, so no
     /// request or response body leaves the database.
+    /// Request and response totals by provider, model and time for one
+    /// session, or all sessions when `session` is None. Reads no bodies.
+    pub async fn usage_stats(&self, session: Option<i64>) -> Result<UsageStats> {
+        let rows = sqlx::query(
+            "SELECT id, created_at_ms,
+                    json_extract(kind, '$.type') AS kind,
+                    json_extract(kind, '$.provider') AS provider,
+                    CASE WHEN json_type(kind, '$.body.model') = 'text'
+                         THEN json_extract(kind, '$.body.model') END AS model,
+                    json_extract(kind, '$.request_id') AS request_id,
+                    json_extract(kind, '$.status') AS status,
+                    json_type(kind, '$.usage') = 'object' AS has_usage,
+                    json_extract(kind, '$.usage.input_tokens') AS input_tokens,
+                    json_extract(kind, '$.usage.output_tokens') AS output_tokens,
+                    json_extract(kind, '$.usage.cost_usd_micros') AS cost,
+                    json_extract(kind, '$.usage.cache_read_tokens') AS cache_read,
+                    json_extract(kind, '$.usage.cache_write_tokens') AS cache_write,
+                    json_type(kind, '$.body.omitted') = 'text' AS omitted,
+                    json_extract(http, '$.method') AS method,
+                    json_extract(http, '$.path_and_query') AS path,
+                    json_extract(http, '$.complete') AS complete
+             FROM events
+             WHERE json_extract(kind, '$.type') IN ('request', 'response')
+               AND (?1 IS NULL OR session_id = ?1)
+             ORDER BY id",
+        )
+        .bind(session)
+        .fetch_all(&self.pool)
+        .await?;
+        // A response belongs to its request's provider and model.
+        let mut origins: BTreeMap<i64, (String, Option<String>)> = BTreeMap::new();
+        let mut parsed = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let id: i64 = row.try_get("id")?;
+            let at: i64 = row.try_get("created_at_ms")?;
+            let kind: Option<String> = row.try_get("kind")?;
+            let is_request = kind.as_deref() == Some("request");
+            let key = if is_request {
+                let provider: Option<String> = row.try_get("provider")?;
+                let model: Option<String> = row.try_get("model")?;
+                let key = (
+                    provider.unwrap_or_else(|| "unknown".into()),
+                    model.filter(|m| !m.is_empty() && m.chars().count() <= 200),
+                );
+                origins.insert(id, key.clone());
+                key
+            } else {
+                let request: Option<i64> = row.try_get("request_id")?;
+                request
+                    .and_then(|r| origins.get(&r).cloned())
+                    .unwrap_or_else(|| ("unknown".into(), None))
+            };
+            let count = |name: &str| -> sqlx::Result<Option<u64>> {
+                Ok(row
+                    .try_get::<Option<i64>, _>(name)?
+                    .map(|v| v.max(0) as u64))
+            };
+            let mut delta = UsageTotals::default();
+            let complete: Option<i64> = row.try_get("complete")?;
+            let omitted: Option<i64> = row.try_get("omitted")?;
+            delta.interrupted = u64::from(complete == Some(0));
+            delta.omitted = u64::from(omitted == Some(1));
+            if is_request {
+                delta.requests = 1;
+            } else {
+                delta.responses = 1;
+                let status = count("status")?
+                    .and_then(|s| u16::try_from(s).ok())
+                    .unwrap_or(0);
+                delta.failed = u64::from(status >= 400);
+                let method: Option<String> = row.try_get("method")?;
+                let path: Option<String> = row.try_get("path")?;
+                if let (Some(method), Some(path)) = (method, path) {
+                    delta.usage_expected = u64::from(expects_usage(&method, &path, status));
+                }
+                if row.try_get::<Option<i64>, _>("has_usage")? == Some(1) {
+                    delta.usage_reported = 1;
+                    delta.input_tokens = count("input_tokens")?.unwrap_or(0);
+                    delta.output_tokens = count("output_tokens")?.unwrap_or(0);
+                    let (read, write) = (count("cache_read")?, count("cache_write")?);
+                    if read.is_some() || write.is_some() {
+                        delta.cache_reported = 1;
+                        delta.cache_read_tokens = read.unwrap_or(0);
+                        delta.cache_write_tokens = write.unwrap_or(0);
+                    }
+                    if let Some(cost) = count("cost")? {
+                        delta.priced = 1;
+                        delta.cost_usd_micros = cost;
+                    }
+                }
+            }
+            parsed.push((at, key, delta));
+        }
+        let mut stats = UsageStats {
+            session_id: session,
+            ..Default::default()
+        };
+        let mut groups: BTreeMap<(String, Option<String>), UsageTotals> = BTreeMap::new();
+        let (first, last) = (
+            parsed.iter().map(|p| p.0).min(),
+            parsed.iter().map(|p| p.0).max(),
+        );
+        let (start, width) = match (first, last) {
+            (Some(first), Some(last)) => {
+                let width = bucket_size(last.saturating_sub(first));
+                (first.div_euclid(width) * width, width)
+            }
+            _ => (0, bucket_size(0)),
+        };
+        stats.bucket_ms = width;
+        if let Some(last) = last {
+            let count = (last.div_euclid(width) * width - start) / width + 1;
+            stats.buckets = (0..count)
+                .map(|i| UsageBucket {
+                    start_ms: start + i * width,
+                    totals: UsageTotals::default(),
+                })
+                .collect();
+        }
+        for (at, key, delta) in parsed {
+            add(&mut stats.total, &delta);
+            add(groups.entry(key).or_default(), &delta);
+            let index = ((at - start) / width) as usize;
+            if let Some(bucket) = stats.buckets.get_mut(index) {
+                add(&mut bucket.totals, &delta);
+            }
+        }
+        stats.groups = groups
+            .into_iter()
+            .map(|((provider, model), totals)| UsageGroup {
+                provider,
+                model,
+                totals,
+            })
+            .collect();
+        // Busiest first, then by name, for a stable order.
+        stats.groups.sort_by(|a, b| {
+            (b.totals.requests + b.totals.responses)
+                .cmp(&(a.totals.requests + a.totals.responses))
+                .then_with(|| (&a.provider, &a.model).cmp(&(&b.provider, &b.model)))
+        });
+        Ok(stats)
+    }
+
     pub async fn session_stats(&self) -> Result<Vec<SessionStats>> {
         let mut stats: BTreeMap<i64, SessionStats> = sqlx::query(
             "SELECT s.id, (SELECT COUNT(*) FROM branches b WHERE b.session_id = s.id) AS branches
@@ -688,4 +833,26 @@ fn record_row(row: SqliteRow) -> sqlx::Result<SnapshotRecord> {
         label: row.try_get("label")?,
         created_at_ms: row.try_get("created_at_ms")?,
     })
+}
+
+fn add(total: &mut UsageTotals, delta: &UsageTotals) {
+    let pairs = [
+        (&mut total.requests, delta.requests),
+        (&mut total.responses, delta.responses),
+        (&mut total.failed, delta.failed),
+        (&mut total.interrupted, delta.interrupted),
+        (&mut total.omitted, delta.omitted),
+        (&mut total.usage_expected, delta.usage_expected),
+        (&mut total.usage_reported, delta.usage_reported),
+        (&mut total.input_tokens, delta.input_tokens),
+        (&mut total.output_tokens, delta.output_tokens),
+        (&mut total.cache_reported, delta.cache_reported),
+        (&mut total.cache_read_tokens, delta.cache_read_tokens),
+        (&mut total.cache_write_tokens, delta.cache_write_tokens),
+        (&mut total.priced, delta.priced),
+        (&mut total.cost_usd_micros, delta.cost_usd_micros),
+    ];
+    for (sum, value) in pairs {
+        *sum = sum.saturating_add(value);
+    }
 }

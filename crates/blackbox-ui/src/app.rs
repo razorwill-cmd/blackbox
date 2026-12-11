@@ -61,6 +61,7 @@ pub fn Icon(name: &'static str) -> impl IntoView {
         "chevron" => "m9 6 6 6-6 6",
         "file" => "M6 3h9l4 4v14H6Z M14 3v5h5",
         "chart" => "M4 20V4 M4 20h16 M8 16v-5 M12 16V8 M16 16v-3",
+        "gauge" => "M4 16a8 8 0 1 1 16 0 M12 16l4-5 M4 20h16",
         _ => "M12 5v14 M5 12h14",
     };
     view! {<svg class="icon" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d=path/></svg>}

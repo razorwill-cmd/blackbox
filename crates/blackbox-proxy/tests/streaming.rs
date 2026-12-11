@@ -156,6 +156,9 @@ async fn gated_stream(
                 output_tokens: expected.1,
                 // Local llama.cpp has no API bill; mocks name no priced model.
                 cost_usd_micros: (provider == "llama").then_some(0),
+                // Only the Anthropic mock reports cache reads and writes.
+                cache_read_tokens: (provider == "anthropic").then_some(2),
+                cache_write_tokens: (provider == "anthropic").then_some(3),
             }),
         }
     );
@@ -255,7 +258,8 @@ async fn compressed_json_status_headers_and_wire_bytes_survive_proxy() {
             usage: Some(TokenUsage {
                 input_tokens: 9,
                 output_tokens: 2,
-                cost_usd_micros: None
+                cost_usd_micros: None,
+                ..Default::default()
             }),
         }
     );

@@ -1,13 +1,17 @@
 //! One module per sidebar destination.
 mod about;
+mod health;
 mod overview;
 mod sessions;
 mod timeline;
+mod usage;
 
 pub use about::About;
+pub use health::RecorderHealth;
 pub use overview::Overview;
 pub use sessions::Sessions;
 pub use timeline::TimelinePage;
+pub use usage::Usage;
 
 use leptos::prelude::*;
 

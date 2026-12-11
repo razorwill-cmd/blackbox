@@ -13,6 +13,8 @@ pub struct Bin {
     pub requests: u64,
     pub responses: u64,
     pub checkpoints: u64,
+    /// Responses with an HTTP status of 400 or more.
+    pub failed: u64,
     pub input_tokens: u64,
     pub output_tokens: u64,
     /// Responses in this bucket that reported usage.
@@ -52,8 +54,9 @@ pub fn bins<'a>(events: impl IntoIterator<Item = &'a Event>, max: usize) -> Vec<
         match &event.kind {
             EventKind::Request { .. } => bin.requests += 1,
             EventKind::Snapshot => bin.checkpoints += 1,
-            EventKind::Response { usage, .. } => {
+            EventKind::Response { usage, status, .. } => {
                 bin.responses += 1;
+                bin.failed += u64::from(*status >= 400);
                 if let Some(usage) = usage {
                     bin.reported += 1;
                     bin.input_tokens = bin.input_tokens.saturating_add(usage.input_tokens);
@@ -67,6 +70,24 @@ pub fn bins<'a>(events: impl IntoIterator<Item = &'a Event>, max: usize) -> Vec<
         }
     }
     out
+}
+
+/// A server-side usage bucket as a chart bin.
+pub fn from_bucket(bucket: &blackbox_core::UsageBucket, width_ms: i64) -> Bin {
+    let t = &bucket.totals;
+    Bin {
+        start_ms: bucket.start_ms,
+        end_ms: bucket.start_ms + width_ms,
+        requests: t.requests,
+        responses: t.responses,
+        checkpoints: 0,
+        failed: t.failed,
+        input_tokens: t.input_tokens,
+        output_tokens: t.output_tokens,
+        reported: t.usage_reported,
+        cost_usd_micros: t.cost_usd_micros,
+        priced: t.priced,
+    }
 }
 
 /// Requests per provider, most first.
@@ -141,6 +162,7 @@ mod tests {
                     input_tokens,
                     output_tokens,
                     cost_usd_micros,
+                    ..Default::default()
                 },
             ),
         }

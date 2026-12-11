@@ -33,6 +33,7 @@ async fn sessions_events_and_snapshot_links_survive_reopen() -> Result<()> {
             input_tokens: 4,
             output_tokens: 1,
             cost_usd_micros: Some(5),
+            ..Default::default()
         }),
     };
     fs::write(project.path().join("recorded"), [0, 128, 255])?;

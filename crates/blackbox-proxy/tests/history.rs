@@ -486,6 +486,7 @@ async fn session_stats_count_usage_failures_and_unknowns_without_bodies() {
             input_tokens: input,
             output_tokens: output,
             cost_usd_micros: cost,
+            ..Default::default()
         })
     };
     let store = &app.store;
@@ -613,4 +614,197 @@ async fn session_names_are_required_and_bounded() {
         200
     );
     assert_eq!(body["branch"]["name"], "main");
+}
+
+#[tokio::test]
+async fn usage_stats_group_by_provider_model_and_time_without_bodies() {
+    use blackbox_core::{HttpMetadata, TokenUsage, UsageStats};
+    let app = App::new().await;
+    let store = &app.store;
+    let (session, branch) = (app.session.id, app.branch.id);
+    let http = |path: &str, complete: bool| HttpMetadata {
+        method: "POST".into(),
+        path_and_query: path.into(),
+        content_type: None,
+        content_encoding: None,
+        complete,
+    };
+    let request = |provider: &str, body| EventKind::Request {
+        provider: provider.into(),
+        body,
+    };
+    let response = |request_id, status, usage| EventKind::Response {
+        request_id,
+        status,
+        body: json!({"text": "private reply"}),
+        usage,
+    };
+    let opus = store
+        .log_http_event(
+            session,
+            branch,
+            request(
+                "anthropic",
+                json!({"model": "claude-opus-5-5", "secret": "prompt"}),
+            ),
+            http("/v1/messages", true),
+        )
+        .await
+        .unwrap();
+    let cached = TokenUsage {
+        input_tokens: 1000,
+        output_tokens: 50,
+        cost_usd_micros: Some(900),
+        cache_read_tokens: Some(800),
+        cache_write_tokens: Some(100),
+    };
+    store
+        .log_http_event(
+            session,
+            branch,
+            response(opus, 200, Some(cached)),
+            http("/v1/messages", true),
+        )
+        .await
+        .unwrap();
+    let again = store
+        .log_http_event(
+            session,
+            branch,
+            request("anthropic", json!({"model": "claude-opus-5-5"})),
+            http("/v1/messages", true),
+        )
+        .await
+        .unwrap();
+    store
+        .log_http_event(
+            session,
+            branch,
+            response(again, 529, None),
+            http("/v1/messages", true),
+        )
+        .await
+        .unwrap();
+    let gpt = store
+        .log_http_event(
+            session,
+            branch,
+            request("openai", json!({"omitted": "too big", "bytes": 9})),
+            http("/v1/chat/completions", true),
+        )
+        .await
+        .unwrap();
+    let plain = TokenUsage {
+        input_tokens: 10,
+        output_tokens: 5,
+        ..Default::default()
+    };
+    store
+        .log_http_event(
+            session,
+            branch,
+            response(gpt, 200, Some(plain)),
+            http("/v1/chat/completions", false),
+        )
+        .await
+        .unwrap();
+    app.checkpoint().await;
+    // Another session's traffic counts only in the all-sessions view.
+    let (other, other_branch) = store.create_session("other").await.unwrap();
+    store
+        .log_http_event(
+            other.id,
+            other_branch.id,
+            request("llama", json!({})),
+            http("/completion", true),
+        )
+        .await
+        .unwrap();
+
+    let stats: UsageStats = app
+        .get(&format!("/api/stats/usage?session={session}"))
+        .await;
+    assert_eq!(stats.session_id, Some(session));
+    let t = &stats.total;
+    assert_eq!(
+        (t.requests, t.responses, t.failed, t.interrupted, t.omitted),
+        (3, 3, 1, 1, 1)
+    );
+    assert_eq!((t.usage_expected, t.usage_reported, t.priced), (2, 2, 1));
+    assert_eq!(
+        (t.input_tokens, t.output_tokens, t.cost_usd_micros),
+        (1010, 55, 900)
+    );
+    assert_eq!(
+        (t.cache_reported, t.cache_read_tokens, t.cache_write_tokens),
+        (1, 800, 100)
+    );
+    let names: Vec<_> = stats
+        .groups
+        .iter()
+        .map(|g| (g.provider.as_str(), g.model.as_deref(), g.totals.requests))
+        .collect();
+    assert_eq!(
+        names,
+        [
+            ("anthropic", Some("claude-opus-5-5"), 2),
+            ("openai", None, 1)
+        ]
+    );
+    assert_eq!(stats.groups[0].totals.failed, 1);
+    assert_eq!(stats.bucket_ms, 60_000);
+    assert_eq!(
+        stats
+            .buckets
+            .iter()
+            .map(|b| b.totals.requests + b.totals.responses)
+            .sum::<u64>(),
+        6
+    );
+
+    let all: UsageStats = app.get("/api/stats/usage").await;
+    assert_eq!((all.session_id, all.total.requests), (None, 4));
+    let text = app
+        .client
+        .get(format!("{}/api/stats/usage", app.url))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(!text.contains("secret") && !text.contains("private"));
+    let missing = app
+        .client
+        .get(format!("{}/api/stats/usage?session=999", app.url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+    let anonymous = Client::new()
+        .get(format!("{}/api/stats/usage", app.url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn recorder_status_names_the_recording_session() {
+    use blackbox_core::RecorderStatus;
+    let app = App::new().await;
+    let status: RecorderStatus = app.get("/api/recorder").await;
+    assert_eq!(
+        (status.session_id, status.branch_id),
+        (app.session.id, app.branch.id)
+    );
+    assert!(status.redact);
+    assert!(status.started_at_ms > 1_700_000_000_000);
+    assert!(status.budget_bytes >= blackbox_proxy::MIN_MEMORY_BUDGET);
+    let anonymous = Client::new()
+        .get(format!("{}/api/recorder", app.url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
 }

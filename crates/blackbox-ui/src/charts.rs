@@ -4,8 +4,22 @@ use leptos::prelude::*;
 
 use crate::{
     analytics::Bin,
-    app::{count, dollars, time},
+    app::{count, date_time, dollars, time},
 };
+
+/// A bucket boundary: the time of day, or the date too once a series spans
+/// a day or more.
+fn when(bins: &[Bin], ms: i64) -> String {
+    let span = match (bins.first(), bins.last()) {
+        (Some(a), Some(b)) => b.end_ms - a.start_ms,
+        _ => 0,
+    };
+    if span >= 86_400_000 {
+        date_time(ms)
+    } else {
+        time(ms)
+    }
+}
 
 /// One stacked series of a bar chart.
 #[derive(Clone, Copy)]
@@ -49,8 +63,8 @@ pub fn StackedBars(
                             .map(|b| series.iter().map(|s| (s.value)(b)).sum::<u64>())
                             .sum()
                     ),
-                    time(a.start_ms),
-                    time(b.end_ms),
+                    when(bins, a.start_ms),
+                    when(bins, b.end_ms),
                     totals.join(", ")
                 ),
                 _ => format!("No {unit}"),
@@ -75,12 +89,12 @@ pub fn StackedBars(
                         let h = v as f64 / max as f64 * (HEIGHT - 4.0);
                         y -= h;
                         (v > 0).then(|| view!{<rect class=s.class x=x y=y width=(slot - gap).max(1.0) height=h>
-                            <title>{format!("{} {} · {}–{} UTC", count(v), s.label.to_lowercase(), time(bin.start_ms), time(bin.end_ms))}</title></rect>})
+                            <title>{format!("{} {} · {}–{} UTC", count(v), s.label.to_lowercase(), when(&bins, bin.start_ms), when(&bins, bin.end_ms))}</title></rect>})
                     }).collect_view();
                     view!{<g>{parts}</g>}
                 }).collect_view();
-                let first = bins.first().map(|b| time(b.start_ms)).unwrap_or_default();
-                let last = bins.last().map(|b| time(b.end_ms)).unwrap_or_default();
+                let first = bins.first().map(|b| when(&bins, b.start_ms)).unwrap_or_default();
+                let last = bins.last().map(|b| when(&bins, b.end_ms)).unwrap_or_default();
                 view!{
                     <div class="chart-plot">
                         <span class="chart-max">{count(max)}</span>
@@ -126,8 +140,8 @@ pub fn CostLine(bins: Signal<Vec<Bin>>, expected: Signal<u64>) -> impl IntoView 
                 let area = format!("{line} {WIDTH},{HEIGHT}");
                 let partial = priced < expected.get();
                 let total = if partial { format!("≥ {}", dollars(running)) } else { dollars(running) };
-                let first = bins.first().map(|b| time(b.start_ms)).unwrap_or_default();
-                let last = bins.last().map(|b| time(b.end_ms)).unwrap_or_default();
+                let first = bins.first().map(|b| when(&bins, b.start_ms)).unwrap_or_default();
+                let last = bins.last().map(|b| when(&bins, b.end_ms)).unwrap_or_default();
                 let described = format!("Estimated cost reached {total} between {first} and {last} UTC");
                 view!{
                     <div class="chart-plot">

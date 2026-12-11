@@ -4,6 +4,8 @@
 //! GET /api/snapshots/{id}/diff accepts an optional base snapshot ID (?base=).
 //! POST /api/sessions/{id}/rewind/{event_id} restores that exact checkpoint.
 //! GET /api/stats/sessions returns per-session totals without any bodies.
+//! GET /api/stats/usage returns totals by provider, model and time, for one
+//! session (?session=) or all of them, without any bodies.
 use axum::{
     Json, Router,
     extract::{Path, Query, Request, State},
@@ -12,7 +14,10 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use blackbox_core::{Branch, Event, Session, SessionStats, SnapshotDiff, SnapshotManifest};
+use blackbox_core::{
+    Branch, Event, RecorderStatus, Session, SessionStats, SnapshotDiff, SnapshotManifest,
+    UsageStats,
+};
 use blackbox_store::Store;
 
 use crate::auth::ApiToken;
@@ -25,6 +30,7 @@ pub fn routes(store: Store, token: ApiToken) -> Router {
     let api = Router::new()
         .route("/api/sessions", get(sessions).post(create_session))
         .route("/api/stats/sessions", get(session_stats))
+        .route("/api/stats/usage", get(usage_stats))
         .route("/api/sessions/{id}/branches", get(branches))
         .route("/api/sessions/{id}/events", get(events).post(checkpoint))
         .route("/api/snapshots/{id}/diff", get(diff))
@@ -41,16 +47,39 @@ pub fn routes(store: Store, token: ApiToken) -> Router {
     api.merge(login).layer(middleware::from_fn(check_origin))
 }
 
-/// `GET /api/recorder`: the recorder's memory budget and what it dropped.
-pub(crate) fn recorder_routes(budget: crate::budget::Budget, token: ApiToken) -> Router {
+/// What `/api/recorder` reports besides the live budget figures.
+#[derive(Clone)]
+pub(crate) struct RecorderInfo {
+    pub budget: crate::budget::Budget,
+    pub session_id: i64,
+    pub branch_id: i64,
+    pub started_at_ms: i64,
+    pub redact: bool,
+}
+
+/// `GET /api/recorder`: where the proxy records, its memory budget and what it dropped.
+pub(crate) fn recorder_routes(info: RecorderInfo, token: ApiToken) -> Router {
     Router::new()
-        .route(
-            "/api/recorder",
-            get(|State(budget): State<crate::budget::Budget>| async move { Json(budget.stats()) }),
-        )
+        .route("/api/recorder", get(recorder_status))
         .route_layer(middleware::from_fn_with_state(token, crate::auth::require))
-        .with_state(budget)
+        .with_state(info)
         .layer(middleware::from_fn(check_origin))
+}
+
+async fn recorder_status(State(info): State<RecorderInfo>) -> Json<RecorderStatus> {
+    let budget = info.budget.stats();
+    Json(RecorderStatus {
+        session_id: info.session_id,
+        branch_id: info.branch_id,
+        started_at_ms: info.started_at_ms,
+        redact: info.redact,
+        budget_bytes: budget.budget_bytes,
+        reserved_bytes: budget.reserved_bytes,
+        high_water_bytes: budget.high_water_bytes,
+        omitted_for_budget: budget.omitted_for_budget,
+        omitted_for_queue: budget.omitted_for_queue,
+        rejected_uploads: budget.rejected_uploads,
+    })
 }
 
 // Browser POSTs can mutate the local filesystem, and WS bypasses browser CORS.
@@ -122,6 +151,23 @@ impl IntoResponse for ApiError {
 
 async fn sessions(State(store): State<Store>) -> Result<Json<Vec<Session>>, ApiError> {
     Ok(Json(store.sessions().await?))
+}
+
+#[derive(Deserialize)]
+struct UsageQuery {
+    session: Option<i64>,
+}
+
+async fn usage_stats(
+    State(store): State<Store>,
+    Query(query): Query<UsageQuery>,
+) -> Result<Json<UsageStats>, ApiError> {
+    if let Some(id) = query.session
+        && !store.sessions().await?.iter().any(|s| s.id == id)
+    {
+        return Err(ApiError::Client(StatusCode::NOT_FOUND, "session not found"));
+    }
+    Ok(Json(store.usage_stats(query.session).await?))
 }
 
 async fn session_stats(State(store): State<Store>) -> Result<Json<Vec<SessionStats>>, ApiError> {

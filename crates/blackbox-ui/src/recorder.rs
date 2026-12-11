@@ -55,6 +55,8 @@ pub struct Recorder {
     pub sessions_error: RwSignal<Option<String>>,
     pub history_error: RwSignal<Option<String>>,
     pub loading: RwSignal<bool>,
+    /// The session the proxy is recording into, once `/api/recorder` answers.
+    pub recording: RwSignal<Option<i64>>,
     revision: RwSignal<u64>,
     pub visible: Memo<Vec<Arc<Event>>>,
     pub active: Memo<Option<Arc<Event>>>,
@@ -108,6 +110,7 @@ impl Recorder {
             sessions_error: RwSignal::new(None),
             history_error: RwSignal::new(None),
             loading: RwSignal::new(true),
+            recording: RwSignal::new(None),
             revision: RwSignal::new(0),
         }
     }
@@ -117,6 +120,11 @@ impl Recorder {
             self.load_history(id);
         }
         spawn_local(async move {
+            // Open the session being recorded, not merely the newest one. The
+            // MCP-only server has no recorder, so fall back to the newest.
+            if let Ok(status) = get::<blackbox_core::RecorderStatus>("/api/recorder").await {
+                self.recording.set(Some(status.session_id));
+            }
             match get::<Vec<Session>>("/api/sessions").await {
                 Ok(sessions) => {
                     self.sessions_error.set(None);
@@ -125,10 +133,14 @@ impl Recorder {
                     self.sessions
                         .update(|map| map.extend(sessions.into_iter().map(|s| (s.id, s))));
                     if self.session.get_untracked().is_none() {
-                        if let Some(id) = self
-                            .sessions
-                            .with_untracked(|map| map.keys().next_back().copied())
-                        {
+                        let recording = self
+                            .recording
+                            .get_untracked()
+                            .filter(|id| self.sessions.with_untracked(|map| map.contains_key(id)));
+                        if let Some(id) = recording.or_else(|| {
+                            self.sessions
+                                .with_untracked(|map| map.keys().next_back().copied())
+                        }) {
                             self.select_session(id);
                         } else {
                             self.loading.set(false);

@@ -58,11 +58,20 @@ pub enum EventKind {
     Snapshot,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TokenUsage {
+    /// All input tokens, including any read from or written to the cache.
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub cost_usd_micros: Option<u64>,
+    /// Input tokens read from the prompt cache, when the provider reported
+    /// them. Part of `input_tokens`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_read_tokens: Option<u64>,
+    /// Input tokens written to the prompt cache, when the provider reported
+    /// them. Part of `input_tokens`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_tokens: Option<u64>,
 }
 
 /// Keys are UTF-8 paths relative to the workspace, using '/' as separator.
@@ -89,6 +98,8 @@ pub enum SnapshotEntry {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
+// Messages are built and sent once; boxing the event would only add an allocation.
+#[allow(clippy::large_enum_variant)]
 pub enum WsMessage {
     SessionCreated(Session),
     BranchCreated(Branch),
@@ -180,10 +191,137 @@ pub struct SessionStats {
     pub last_event_ms: Option<i64>,
 }
 
+/// Request and response totals for one slice of recorded traffic.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct UsageTotals {
+    pub requests: u64,
+    pub responses: u64,
+    /// Responses with an HTTP status of 400 or more.
+    pub failed: u64,
+    /// Requests or responses whose body ended early.
+    pub interrupted: u64,
+    /// Requests or responses stored only as a size placeholder.
+    pub omitted: u64,
+    /// Successful inference responses, which should report usage.
+    pub usage_expected: u64,
+    /// Responses that reported usage.
+    pub usage_reported: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    /// Responses that reported cache reads or writes.
+    pub cache_reported: u64,
+    pub cache_read_tokens: u64,
+    pub cache_write_tokens: u64,
+    /// Responses with an estimated cost.
+    pub priced: u64,
+    pub cost_usd_micros: u64,
+}
+
+/// Totals for one provider route and the model named in its requests.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct UsageGroup {
+    pub provider: String,
+    /// The request body's `model`, if it named one.
+    pub model: Option<String>,
+    #[serde(flatten)]
+    pub totals: UsageTotals,
+}
+
+/// Totals for the time slice starting at `start_ms`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct UsageBucket {
+    pub start_ms: i64,
+    #[serde(flatten)]
+    pub totals: UsageTotals,
+}
+
+/// `GET /api/stats/usage`: traffic totals overall, by provider and model, and
+/// over time, for one session or all of them. Computed without any body.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsageStats {
+    pub session_id: Option<i64>,
+    pub total: UsageTotals,
+    pub groups: Vec<UsageGroup>,
+    /// Width of each bucket in milliseconds.
+    pub bucket_ms: i64,
+    /// Consecutive buckets from the first to the last request or response.
+    pub buckets: Vec<UsageBucket>,
+}
+
+/// Bucket widths for usage over time, from one minute to one week.
+pub const BUCKET_SIZES: [i64; 8] = [
+    60_000,
+    5 * 60_000,
+    15 * 60_000,
+    3_600_000,
+    6 * 3_600_000,
+    86_400_000,
+    7 * 86_400_000,
+    28 * 86_400_000,
+];
+
+/// The most buckets a usage series has, unless the span exceeds the widest
+/// bucket's range.
+pub const MAX_BUCKETS: i64 = 120;
+
+/// The narrowest bucket width that splits `span_ms` into at most
+/// `MAX_BUCKETS` buckets.
+pub fn bucket_size(span_ms: i64) -> i64 {
+    let span = span_ms.max(0);
+    BUCKET_SIZES
+        .into_iter()
+        .find(|size| span / size < MAX_BUCKETS)
+        .unwrap_or(BUCKET_SIZES[BUCKET_SIZES.len() - 1])
+}
+
+/// `GET /api/recorder`: what this recorder is writing to and its memory
+/// accounting. Reserved bytes are the recorder's own accounting of body
+/// memory, not the process's resident memory.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecorderStatus {
+    pub session_id: i64,
+    pub branch_id: i64,
+    pub started_at_ms: i64,
+    /// Whether known credential formats are masked before storage.
+    pub redact: bool,
+    pub budget_bytes: u64,
+    pub reserved_bytes: u64,
+    pub high_water_bytes: u64,
+    /// Captures recorded as a placeholder because the budget was exhausted.
+    pub omitted_for_budget: u64,
+    /// Captures recorded as a placeholder because one stream's queue overflowed.
+    pub omitted_for_queue: u64,
+    /// Inference uploads refused with 503 while waiting for budget.
+    pub rejected_uploads: u64,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn buckets_stay_within_the_limit() {
+        assert_eq!(bucket_size(0), 60_000);
+        assert_eq!(bucket_size(119 * 60_000), 60_000);
+        assert_eq!(bucket_size(120 * 60_000), 5 * 60_000);
+        assert_eq!(bucket_size(3 * 86_400_000), 3_600_000);
+        assert_eq!(bucket_size(i64::MAX), 28 * 86_400_000);
+        for span in [1, 59_999, 7_200_000, 90 * 86_400_000] {
+            assert!(span / bucket_size(span) < MAX_BUCKETS);
+        }
+    }
+
+    #[test]
+    fn older_usage_rows_without_cache_fields_still_parse() {
+        let usage: TokenUsage = serde_json::from_value(
+            json!({"input_tokens": 5, "output_tokens": 1, "cost_usd_micros": null}),
+        )
+        .unwrap();
+        assert_eq!(usage.cache_read_tokens, None);
+        let text = serde_json::to_string(&usage).unwrap();
+        assert!(!text.contains("cache"));
+    }
 
     #[test]
     fn domain_values_round_trip_through_the_wire_format() {
@@ -201,6 +339,7 @@ mod tests {
                     input_tokens: 2,
                     output_tokens: 1,
                     cost_usd_micros: None,
+                    ..Default::default()
                 }),
             },
             snapshot_id: Some("snapshot".into()),

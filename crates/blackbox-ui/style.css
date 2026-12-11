@@ -189,6 +189,7 @@ pre { font-size: var(--text-sm); line-height: 1.65; tab-size: 4; }
 .check { display: inline-flex; align-items: center; gap: 6px; font-size: var(--text-sm); color: var(--text-secondary); cursor: pointer; }
 .check input { accent-color: var(--accent); margin: 0; }
 .tag { padding: 0 6px; border: 1px solid var(--border); border-radius: var(--radius-sm); font: 10px/18px var(--font-mono); color: var(--text-secondary); white-space: nowrap; }
+.tag.live { margin-left: var(--space-2); border-color: var(--success); color: var(--success); background: var(--success-soft); }
 .tag.warn { border-color: var(--warning); color: var(--warning); background: var(--warning-soft); }
 .help { display: inline-flex; align-items: center; justify-content: center; width: 18px; height: 18px; border: 1px solid var(--border); border-radius: 50%; color: var(--text-muted); font-size: 10px; cursor: help; }
 
@@ -330,10 +331,28 @@ mark { background: var(--warning-soft); color: var(--warning); border-radius: 2p
 .counts .plus { color: var(--diff-add-text); font-weight: 550; }
 .counts .minus { color: var(--diff-remove-text); font-weight: 550; }
 
+/* Tokens & cost and recorder health */
+.note { font-size: var(--text-sm); color: var(--text-secondary); max-width: 90ch; }
+.note b { color: var(--text-primary); }
+.metrics.wide { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+.metric.alert { border-color: var(--warning); }
+.metric.alert .metric-value { color: var(--warning); }
+rect.series-danger, i.series-danger { fill: var(--danger); background: var(--danger); }
+.data-table .th { display: block; padding: 8px var(--space-3); color: var(--text-secondary); font-size: var(--text-xs); }
+.budget { padding: var(--space-3) var(--space-4); display: grid; gap: var(--space-3); }
+.meter { position: relative; height: 12px; border-radius: 6px; background: var(--surface-sunken); border: 1px solid var(--border); overflow: visible; }
+.meter i { display: block; height: 100%; border-radius: 6px; background: var(--accent); }
+.meter .peak { position: absolute; top: -4px; width: 2px; height: 18px; background: var(--warning); transform: translateX(-1px); }
+.meter-legend { display: flex; flex-wrap: wrap; gap: var(--space-4); font: var(--text-xs) var(--font-mono); color: var(--text-secondary); }
+.chart-plot.short { height: 100px; }
+.chart-empty.small { min-height: 100px; }
+.tips { margin: 0; padding: var(--space-3) var(--space-4) var(--space-3) var(--space-6, 32px); display: grid; gap: var(--space-2); font-size: var(--text-sm); color: var(--text-secondary); }
+
 /* Narrow workspaces, whatever the window width. */
 @container (max-width: 960px) {
   .split { grid-template-columns: minmax(0, 1fr); }
   .chart-grid { grid-template-columns: minmax(0, 1fr); }
+  .metrics.wide { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 @container (max-width: 560px) {

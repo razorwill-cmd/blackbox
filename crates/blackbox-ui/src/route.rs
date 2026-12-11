@@ -9,6 +9,8 @@ pub enum Page {
     Overview,
     Sessions,
     Timeline,
+    Usage,
+    Recorder,
     About,
 }
 
@@ -25,6 +27,10 @@ pub const NAVIGATION: &[Section] = &[
         pages: &[Page::Overview, Page::Sessions, Page::Timeline],
     },
     Section {
+        title: "Observe",
+        pages: &[Page::Usage, Page::Recorder],
+    },
+    Section {
         title: "Help",
         pages: &[Page::About],
     },
@@ -36,6 +42,8 @@ impl Page {
             Self::Overview => "overview",
             Self::Sessions => "sessions",
             Self::Timeline => "timeline",
+            Self::Usage => "usage",
+            Self::Recorder => "recorder",
             Self::About => "about",
         }
     }
@@ -45,6 +53,8 @@ impl Page {
             Self::Overview => "Overview",
             Self::Sessions => "Sessions",
             Self::Timeline => "Timeline",
+            Self::Usage => "Tokens & cost",
+            Self::Recorder => "Recorder health",
             Self::About => "About Blackbox",
         }
     }
@@ -55,6 +65,8 @@ impl Page {
             Self::Overview => "grid",
             Self::Sessions => "sessions",
             Self::Timeline => "branch",
+            Self::Usage => "chart",
+            Self::Recorder => "gauge",
             Self::About => "info",
         }
     }

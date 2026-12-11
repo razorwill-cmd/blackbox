@@ -179,8 +179,18 @@ impl RecordingProxy {
     }
 
     pub fn router(&self, store: Store, branch: &Branch, token: ApiToken) -> Router {
-        let mut app = history_router(store.clone(), token.clone())
-            .merge(api::recorder_routes(self.budget.clone(), token.clone()));
+        let mut app = history_router(store.clone(), token.clone()).merge(api::recorder_routes(
+            api::RecorderInfo {
+                budget: self.budget.clone(),
+                session_id: branch.session_id,
+                branch_id: branch.id,
+                started_at_ms: std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_millis() as i64),
+                redact: self.redact,
+            },
+            token.clone(),
+        ));
         for (provider, url) in &self.origins {
             let state = Proxy {
                 client: self.client.clone(),

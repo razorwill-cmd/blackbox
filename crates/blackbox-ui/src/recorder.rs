@@ -66,6 +66,8 @@ pub struct Recorder {
     /// None follows the newest visible event. Explicit selections stay pinned.
     pub cursor: RwSignal<Option<i64>>,
     pub connection: RwSignal<&'static str>,
+    /// The API refused our credentials: the browser has no valid sign-in cookie.
+    pub signed_out: RwSignal<bool>,
     pub sessions_error: RwSignal<Option<String>>,
     pub history_error: RwSignal<Option<String>>,
     pub loading: RwSignal<bool>,
@@ -110,6 +112,7 @@ impl Recorder {
             visible,
             active,
             connection: RwSignal::new("Connecting"),
+            signed_out: RwSignal::new(false),
             sessions_error: RwSignal::new(None),
             history_error: RwSignal::new(None),
             loading: RwSignal::new(true),
@@ -125,6 +128,7 @@ impl Recorder {
             match get::<Vec<Session>>("/api/sessions").await {
                 Ok(sessions) => {
                     self.sessions_error.set(None);
+                    self.signed_out.set(false);
                     // REST and WebSocket overlap. Merge their append-only rows by ID.
                     self.sessions
                         .update(|map| map.extend(sessions.into_iter().map(|s| (s.id, s))));
@@ -140,6 +144,7 @@ impl Recorder {
                     }
                 }
                 Err(e) => {
+                    self.signed_out.set(matches!(e, ApiError::Http(401, _)));
                     self.sessions_error
                         .set(Some(format!("Could not load sessions. {e}")));
                     if self.session.get_untracked().is_none() {

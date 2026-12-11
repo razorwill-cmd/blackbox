@@ -6,9 +6,8 @@ use leptos::{
 };
 
 use crate::{
-    inspector::Inspector,
     recorder::{ApiError, Recorder, decode},
-    timeline::Timeline,
+    shell::Shell,
 };
 
 pub fn event_type(event: &Event) -> &'static str {
@@ -60,9 +59,32 @@ pub fn Icon(name: &'static str) -> impl IntoView {
         "follow" => "M5 5l10 7-10 7z M18 5v14",
         "prev" => "M15 5l-7 7 7 7",
         "next" => "m9 5 7 7-7 7",
+        "grid" => "M4 4h7v7H4Z M13 4h7v7h-7Z M4 13h7v7H4Z M13 13h7v7h-7Z",
+        "info" => "M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18Z M12 11v6 M12 7.5v.5",
+        "menu" => "M4 7h16 M4 12h16 M4 17h16",
+        "close" => "M6 6l12 12 M18 6 6 18",
+        "sidebar" => "M4 4h16v16H4Z M9 4v16",
+        "theme" => "M12 21a9 9 0 1 0 0-18Z M12 3a9 9 0 0 1 0 18",
+        "external" => "M14 4h6v6 M20 4l-9 9 M18 14v6H4V6h6",
         _ => "M12 5v14 M5 12h14",
     };
     view! {<svg class="icon" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d=path/></svg>}
+}
+
+/// One line describing what an event is, for lists and tooltips.
+pub fn summary(event: &Event) -> String {
+    match &event.kind {
+        EventKind::Request { provider, .. } => match &event.http {
+            Some(http) => format!("{provider} · {} {}", http.method, http.path_and_query),
+            None => provider.clone(),
+        },
+        EventKind::Response {
+            status, request_id, ..
+        } => {
+            format!("HTTP {status} · answers #{request_id}")
+        }
+        EventKind::Snapshot => "Workspace checkpoint".into(),
+    }
 }
 
 #[component]
@@ -70,109 +92,7 @@ pub fn App() -> impl IntoView {
     let recorder = Recorder::new();
     recorder.refresh();
     spawn_local_scoped_with_cancellation(recorder.listen());
-    view! {
-        <header class="mast"><div class="mast-inner">
-            <div class="brand"><span class="mark" aria-hidden="true"><i></i><i></i><i></i></span>"Blackbox"</div>
-            <span class="product">"Flight recorder"</span>
-            <div class="connection" class:online=move || recorder.connection.get()=="Live" role="status"><i></i>{move || recorder.connection.get()}</div>
-        </div></header>
-        <main>
-            <div class="overview"><h1>"Session overview"</h1>
-                <label class="session-select"><Icon name="folder"/><span class="sr-only">"Recording session"</span>
-                    <select aria-label="Recording session" on:change=move |ev| if let Ok(id)=event_target_value(&ev).parse() {recorder.select_session(id);}>
-                        {move || recorder.sessions.with(|sessions| sessions.values().rev().map(|session| {
-                            let id=session.id;
-                            view!{<option value=id selected=move || recorder.session.get()==Some(id)>{format!("{} · #{id}",session.name)}</option>}
-                        }).collect_view())}
-                    </select>
-                </label>
-            </div>
-            {move || recorder.sessions_error.get().or_else(||recorder.history_error.get()).map(|msg|view!{
-                <div class="alert" role="alert">{msg} <button on:click=move |_|recorder.refresh()>"Retry"</button></div>
-            })}
-            <Metrics recorder/>
-            <Timeline recorder/>
-            <Inspector recorder/>
-        </main>
-    }
-}
-
-#[component]
-fn Metrics(recorder: Recorder) -> impl IntoView {
-    let metrics = Memo::new(move |_| {
-        recorder.events.with(|rows| {
-            let (mut req, mut res, mut snap) = (0, 0, 0);
-            let (mut input, mut output, mut micros) = (0_u64, 0_u64, 0_u64);
-            let (mut measured, mut priced, mut billable) = (0, 0, 0);
-            for e in rows.values() {
-                match &e.kind {
-                    EventKind::Request { .. } => req += 1,
-                    EventKind::Snapshot => snap += 1,
-                    EventKind::Response { usage, .. } => {
-                        res += 1;
-                        if crate::comparison::expects_usage(e) {
-                            billable += 1;
-                        }
-                        if let Some(u) = usage {
-                            measured += 1;
-                            input = input.saturating_add(u.input_tokens);
-                            output = output.saturating_add(u.output_tokens);
-                            if let Some(cost) = u.cost_usd_micros {
-                                priced += 1;
-                                micros = micros.saturating_add(cost);
-                            }
-                        }
-                    }
-                }
-            }
-            let reported = |known, value: String| {
-                if known == 0 {
-                    "—".to_string()
-                } else if known < billable {
-                    format!("≥ {value}")
-                } else {
-                    value
-                }
-            };
-            let branches = recorder.branches.with(|b| b.len());
-            [
-                (
-                    count(rows.len() as u64),
-                    format!("{req} requests · {res} responses"),
-                ),
-                (
-                    count(snap),
-                    format!(
-                        "{branches} recording {}",
-                        if branches == 1 { "branch" } else { "branches" }
-                    ),
-                ),
-                (
-                    reported(measured, count(input.saturating_add(output))),
-                    if measured == 0 {
-                        "No usage reported".into()
-                    } else {
-                        format!("{} input · {} output", count(input), count(output))
-                    },
-                ),
-                (
-                    reported(priced, dollars(micros)),
-                    if priced == 0 {
-                        "No priced model in this session".into()
-                    } else {
-                        format!("From list prices · {priced} of {billable} responses priced")
-                    },
-                ),
-            ]
-        })
-    });
-    view! {<section class="metrics" aria-label="Session metrics">
-        {["Total events","Checkpoints","Reported tokens","Estimated cost"].into_iter().enumerate().map(|(i,label)|{
-            let icon=["events","checkpoint","tokens","cost"][i];
-            view!{<article class="kpi"><div class="kpi-label">{label}<Icon name=icon/></div>
-                <strong>{move || metrics.with(|m|m[i].0.clone())}</strong><small>{move || metrics.with(|m|m[i].1.clone())}</small></article>}
-        }).collect_view()}
-    </section>}
+    view! {<Shell recorder/>}
 }
 
 #[component]

@@ -1,5 +1,5 @@
 use crate::{
-    app::{Capture, Icon, event_type, time},
+    app::{Icon, event_type, time},
     recorder::{Filter, Recorder},
 };
 use leptos::prelude::*;
@@ -27,7 +27,7 @@ pub fn Timeline(recorder: Recorder) -> impl IntoView {
                 <button class:chosen=move || recorder.filter.get()==filter aria-pressed=move || recorder.filter.get()==filter
                     on:click=move |_|{recorder.filter.set(filter); recorder.cursor.set(None);}>{label}</button>
             }).collect_view()}
-        </div><Capture recorder/></div>
+        </div></div>
         <section class="panel timeline" aria-label="Branch timeline">
             <div class="panel-head"><div class="heading"><Icon name="branch"/><h2>"Branch timeline"</h2></div>
                 <button class="follow" class:enabled=move || recorder.cursor.get().is_none()
@@ -119,7 +119,7 @@ fn Chart(recorder: Recorder) -> impl IntoView {
                     <div class="ruler">{ticks}</div>
                     <div class="tracks" style:height=format!("{height}px")>
                         <svg viewBox=format!("0 0 {width} {height}") preserveAspectRatio="none" aria-hidden="true">
-                            <defs><pattern id="grid" width="30" height="52" patternUnits="userSpaceOnUse"><path d="M0 0V52" stroke="#212125" stroke-width="1" vector-effect="non-scaling-stroke"/></pattern></defs>
+                            <defs><pattern id="grid" width="30" height="52" patternUnits="userSpaceOnUse"><path class="grid-line" d="M0 0V52" stroke-width="1" vector-effect="non-scaling-stroke"/></pattern></defs>
                             <rect width="100%" height="100%" fill="url(#grid)"/>{tracks}
                         </svg>{nodes}
                     </div>

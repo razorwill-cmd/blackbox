@@ -1,0 +1,192 @@
+/* Blackbox Studio design tokens. Every color in the interface comes from here.
+   Text tokens meet WCAG AA (4.5:1) on --background, --surface and
+   --surface-raised in each theme. */
+:root {
+  color-scheme: dark;
+  --background: #09090b;
+  --sidebar: #0d0d10;
+  --surface: #111114;
+  --surface-raised: #18181b;
+  --surface-hover: #202024;
+  --surface-sunken: #0b0b0e;
+
+  --border: #27272a;
+  --border-subtle: #1c1c21;
+  --border-active: #3f3f46;
+
+  --text-primary: #f4f4f5;
+  --text-secondary: #a1a1aa;
+  --text-muted: #8b8b95;
+
+  --accent: #22d3ee;
+  --accent-text: #67e8f9;
+  --accent-soft: #0e2329;
+  --accent-border: #1b4a53;
+  --on-accent: #041014;
+  --success: #34d399;
+  --success-soft: #0f241c;
+  --warning: #fbbf24;
+  --warning-soft: #2a2110;
+  --danger: #f87171;
+  --danger-text: #fca5a5;
+  --danger-soft: #2a1416;
+  --danger-border: #5c2a2e;
+  --checkpoint: #a78bfa;
+  --checkpoint-text: #c4b5fd;
+  --checkpoint-soft: #1d1a2b;
+  --checkpoint-border: #3b3456;
+  --response: #c4c4ce;
+  --response-soft: #1b1d20;
+  --response-border: #34383d;
+  --track: #257180;
+  --track-forked: #79758e;
+  --grid-line: #1e1e22;
+  --diff-add: #0f2119;
+  --diff-add-text: #86d9b4;
+  --diff-remove: #27161a;
+  --diff-remove-text: #f0a5ad;
+  --diff-hunk: #92b3c1;
+  --scrim: rgb(0 0 0 / .6);
+  --shadow: 0 10px 30px rgb(0 0 0 / .45);
+
+  --font-sans: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --font-mono: ui-monospace, "SF Mono", "Cascadia Mono", "JetBrains Mono", Menlo, Consolas, "Liberation Mono", monospace;
+  --text-xs: 11px;
+  --text-sm: 12px;
+  --text-md: 13px;
+  --text-lg: 15px;
+  --text-xl: 20px;
+
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 24px;
+  --space-6: 32px;
+
+  --radius-sm: 3px;
+  --radius-md: 5px;
+  --radius-lg: 8px;
+
+  --sidebar-width: 224px;
+  --sidebar-collapsed-width: 56px;
+  --header-height: 48px;
+  --statusbar-height: 26px;
+  --control-height: 30px;
+  --icon-size: 16px;
+  --focus: 2px solid var(--accent);
+  --transition: 120ms ease;
+}
+
+:root[data-theme=oled] {
+  --background: #000;
+  --sidebar: #000;
+  --surface: #060607;
+  --surface-raised: #0e0e10;
+  --surface-hover: #17171a;
+  --surface-sunken: #000;
+  --border: #222226;
+  --border-subtle: #141417;
+  --border-active: #3a3a41;
+  --grid-line: #131316;
+}
+
+/* Light values appear twice: chosen explicitly, and through "System". */
+:root[data-theme=light] {
+  color-scheme: light;
+  --background: #f6f6f7;
+  --sidebar: #efeff1;
+  --surface: #ffffff;
+  --surface-raised: #f4f4f5;
+  --surface-hover: #e9e9ec;
+  --surface-sunken: #fafafa;
+  --border: #dadade;
+  --border-subtle: #e7e7ea;
+  --border-active: #b9b9c1;
+  --text-primary: #18181b;
+  --text-secondary: #46464f;
+  --text-muted: #61616b;
+  --accent: #0e7490;
+  --accent-text: #0e6f89;
+  --accent-soft: #e3f4f8;
+  --accent-border: #a5d8e4;
+  --on-accent: #ffffff;
+  --success: #047857;
+  --success-soft: #e4f5ee;
+  --warning: #a35207;
+  --warning-soft: #fbf0df;
+  --danger: #b91c1c;
+  --danger-text: #b42020;
+  --danger-soft: #fcebeb;
+  --danger-border: #f0b9b9;
+  --checkpoint: #6d28d9;
+  --checkpoint-text: #5b21b6;
+  --checkpoint-soft: #f1ebfd;
+  --checkpoint-border: #d3c2f5;
+  --response: #52525b;
+  --response-soft: #efeff1;
+  --response-border: #d3d3d8;
+  --track: #0e7490;
+  --track-forked: #7a7690;
+  --grid-line: #ececee;
+  --diff-add: #e6f6ee;
+  --diff-add-text: #106443;
+  --diff-remove: #fcecee;
+  --diff-remove-text: #a1222f;
+  --diff-hunk: #3b6b80;
+  --scrim: rgb(0 0 0 / .35);
+  --shadow: 0 10px 30px rgb(0 0 0 / .15);
+}
+
+@media (prefers-color-scheme: light) {
+  :root[data-theme=system] {
+    color-scheme: light;
+    --background: #f6f6f7;
+    --sidebar: #efeff1;
+    --surface: #ffffff;
+    --surface-raised: #f4f4f5;
+    --surface-hover: #e9e9ec;
+    --surface-sunken: #fafafa;
+    --border: #dadade;
+    --border-subtle: #e7e7ea;
+    --border-active: #b9b9c1;
+    --text-primary: #18181b;
+    --text-secondary: #46464f;
+    --text-muted: #61616b;
+    --accent: #0e7490;
+    --accent-text: #0e6f89;
+    --accent-soft: #e3f4f8;
+    --accent-border: #a5d8e4;
+    --on-accent: #ffffff;
+    --success: #047857;
+    --success-soft: #e4f5ee;
+    --warning: #a35207;
+    --warning-soft: #fbf0df;
+    --danger: #b91c1c;
+    --danger-text: #b42020;
+    --danger-soft: #fcebeb;
+    --danger-border: #f0b9b9;
+    --checkpoint: #6d28d9;
+    --checkpoint-text: #5b21b6;
+    --checkpoint-soft: #f1ebfd;
+    --checkpoint-border: #d3c2f5;
+    --response: #52525b;
+    --response-soft: #efeff1;
+    --response-border: #d3d3d8;
+    --track: #0e7490;
+    --track-forked: #7a7690;
+    --grid-line: #ececee;
+    --diff-add: #e6f6ee;
+    --diff-add-text: #106443;
+    --diff-remove: #fcecee;
+    --diff-remove-text: #a1222f;
+    --diff-hunk: #3b6b80;
+    --scrim: rgb(0 0 0 / .35);
+    --shadow: 0 10px 30px rgb(0 0 0 / .15);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root { --transition: 0ms; }
+  *, *::before, *::after { animation: none !important; transition: none !important; scroll-behavior: auto !important; }
+}

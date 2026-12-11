@@ -15,6 +15,7 @@ blackbox-store.workspace = true
 brotli.workspace = true
 flate2.workspace = true
 futures-util.workspace = true
+getrandom.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true

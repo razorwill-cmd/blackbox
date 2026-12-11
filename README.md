@@ -13,7 +13,7 @@ cargo build --release --locked
 ./target/release/blackbox start --project . --port 8787
 ```
 
-Open [the dashboard](http://127.0.0.1:8787/) in a browser. Trunk generates the assets in `crates/blackbox-ui/dist/`; rebuilding the CLI embeds them with `rust-embed`. You can copy the binary to another directory and run it by itself.
+Open the `Dashboard:` link that `blackbox start` prints. It signs the browser in to that project's recorder (see [Access control](#access-control)); afterwards [the dashboard](http://127.0.0.1:8787/) opens directly. Trunk generates the assets in `crates/blackbox-ui/dist/`; rebuilding the CLI embeds them with `rust-embed`. You can copy the binary to another directory and run it by itself.
 
 If `dist/` is missing, the CLI build script runs `trunk build --release --locked` itself, so a fresh checkout also builds with plain Cargo. Trunk and the `wasm32-unknown-unknown` target must be installed. Set `BLACKBOX_TRUNK` to use a Trunk binary that is not on `PATH`. To install from the repository:
 
@@ -60,7 +60,19 @@ Providers do not report cost, so the dashboard shows an estimate. For each Anthr
 | POST | `/api/sessions/{id}/rewind/{event_id}` | Restore the event's manifest and return the full pre-rewind safety snapshot ID |
 | WebSocket | `/ws` | New sessions, branches, and events in database commit order from the proxy and MCP writers |
 
-Connect the WebSocket before loading history and deduplicate by ID when merging live and historical rows. The server binds to loopback and accepts same-origin browser requests.
+Connect the WebSocket before loading history and deduplicate by ID when merging live and historical rows.
+
+### Access control
+
+The history API and `/ws` require the project's access token, so other programs on the machine cannot read recorded traffic or rewind the workspace without it. The provider routes (`/openai`, `/anthropic`, `/llama`) do not: agents authenticate to their provider as usual.
+
+The token lives in `.blackbox/api-token`. `blackbox start` creates it on first use, with owner-only permissions on Unix, and reuses it afterwards. Scripts send it as a header:
+
+```bash
+curl -H "Authorization: Bearer $(cat .blackbox/api-token)" http://127.0.0.1:8787/api/sessions
+```
+
+The printed `Dashboard:` link opens `/auth?token=…`, which sets an `HttpOnly`, `SameSite=Strict` cookie for that port and redirects to the dashboard. Treat the link like a password: if you redirect `blackbox start` output into a file inside the project, checkpoints will record the link. To revoke access, stop the server, delete `.blackbox/api-token`, and start again. The server also binds only to loopback and rejects cross-origin browser requests. The token does not protect against code running as your user, which can read the token file.
 
 ## Use with Claude Code
 

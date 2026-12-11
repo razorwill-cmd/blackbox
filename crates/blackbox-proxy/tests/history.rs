@@ -2,7 +2,7 @@ use std::{fs, time::Duration};
 
 use axum::{Json, Router, routing::post};
 use blackbox_core::{Branch, ChangeKind, Event, EventKind, Session, SnapshotDiff, WsMessage};
-use blackbox_proxy::{Upstreams, router};
+use blackbox_proxy::{ApiToken, Upstreams, router};
 use blackbox_store::Store;
 use futures_util::StreamExt;
 use reqwest::{Client, StatusCode};
@@ -15,6 +15,17 @@ use tokio::{
     time::timeout,
 };
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
+
+const TOKEN: &str = "test-token-0123456789abcdef0123456789";
+
+fn signed(url: &str) -> tokio_tungstenite::tungstenite::handshake::client::Request {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    let mut request = url.into_client_request().unwrap();
+    request
+        .headers_mut()
+        .insert("authorization", format!("Bearer {TOKEN}").parse().unwrap());
+    request
+}
 
 struct App {
     root: TempDir,
@@ -54,10 +65,17 @@ impl App {
                 anthropic: &upstream,
                 llama: &upstream,
             },
+            ApiToken::new(TOKEN),
         )
         .unwrap();
         let url = listen(router, &mut servers).await;
+        let mut auth = reqwest::header::HeaderMap::new();
+        auth.insert(
+            reqwest::header::AUTHORIZATION,
+            format!("Bearer {TOKEN}").parse().unwrap(),
+        );
         let client = Client::builder()
+            .default_headers(auth)
             .timeout(Duration::from_secs(5))
             .build()
             .unwrap();
@@ -274,8 +292,8 @@ async fn next_message(socket: &mut Socket) -> WsMessage {
 async fn connected_clients_receive_committed_provider_and_checkpoint_events() {
     let app = App::new().await;
     let ws_url = format!("{}/ws", app.url.replace("http://", "ws://"));
-    let (mut left, _) = connect_async(&ws_url).await.unwrap();
-    let (mut right, _) = connect_async(&ws_url).await.unwrap();
+    let (mut left, _) = connect_async(signed(&ws_url)).await.unwrap();
+    let (mut right, _) = connect_async(signed(&ws_url)).await.unwrap();
 
     let resp = app
         .client
@@ -332,9 +350,12 @@ async fn connected_clients_receive_committed_provider_and_checkpoint_events() {
 #[tokio::test]
 async fn websocket_observes_checkpoint_from_an_independent_store() {
     let app = App::new().await;
-    let (mut socket, _) = connect_async(format!("{}/ws", app.url.replace("http://", "ws://")))
-        .await
-        .unwrap();
+    let (mut socket, _) = connect_async(signed(&format!(
+        "{}/ws",
+        app.url.replace("http://", "ws://")
+    )))
+    .await
+    .unwrap();
     let mcp_store = Store::open(app.root.path()).await.unwrap();
     let (session, branch) = mcp_store.create_session("MCP").await.unwrap();
     let (_, event) = mcp_store
@@ -353,4 +374,87 @@ async fn websocket_observes_checkpoint_from_an_independent_store() {
         next_message(&mut socket).await,
         WsMessage::EventLogged(event)
     );
+}
+
+#[tokio::test]
+async fn history_and_live_feed_require_the_token() {
+    let app = App::new().await;
+    let kept = app.checkpoint().await;
+    fs::write(app.root.path().join("note.txt"), "unrecorded").unwrap();
+    let anonymous = Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let url = |path: &str| format!("{}{path}", app.url);
+
+    // No token, a wrong Bearer token, and a cookie meant for another port.
+    let port = app.url.rsplit(':').next().unwrap().to_owned();
+    for request in [
+        anonymous.get(url("/api/sessions")),
+        anonymous
+            .get(url("/api/sessions"))
+            .bearer_auth("wrong-token-0123456789abcdef0123456789"),
+        anonymous
+            .get(url("/api/sessions"))
+            .header("cookie", format!("blackbox_token_1={TOKEN}")),
+        anonymous.post(url(&format!(
+            "/api/sessions/{}/rewind/{}",
+            app.session.id, kept.id
+        ))),
+        anonymous
+            .post(url(&app.events_path()))
+            .json(&json!({"branch_id": app.branch.id})),
+    ] {
+        let response = request.send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        let body: serde_json::Value = response.json().await.unwrap();
+        assert!(body["error"].as_str().unwrap().contains("blackbox start"));
+    }
+    // The refused rewind and checkpoint changed nothing.
+    assert_eq!(
+        fs::read_to_string(app.root.path().join("note.txt")).unwrap(),
+        "unrecorded"
+    );
+    assert_eq!(app.store.events(app.session.id).await.unwrap().len(), 1);
+    let ws = format!("{}/ws", app.url.replace("http://", "ws://"));
+    assert!(connect_async(&ws).await.is_err());
+
+    // A wrong link is refused; the right one sets a cookie for this port only.
+    let bad = anonymous.get(url("/auth?token=nope")).send().await.unwrap();
+    assert_eq!(bad.status(), StatusCode::UNAUTHORIZED);
+    let login = anonymous
+        .get(url(&format!("/auth?token={TOKEN}")))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(login.status(), StatusCode::SEE_OTHER);
+    assert_eq!(login.headers()["location"], "/");
+    let cookie = login.headers()["set-cookie"].to_str().unwrap().to_owned();
+    assert!(cookie.starts_with(&format!("blackbox_token_{port}={TOKEN};")));
+    assert!(cookie.contains("HttpOnly") && cookie.contains("SameSite=Strict"));
+    let pair = cookie.split(';').next().unwrap().to_owned();
+    let sessions = anonymous
+        .get(url("/api/sessions"))
+        .header("cookie", &pair)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sessions.status(), StatusCode::OK);
+    let mut request = {
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+        ws.as_str().into_client_request().unwrap()
+    };
+    request
+        .headers_mut()
+        .insert("cookie", pair.parse().unwrap());
+    assert!(connect_async(request).await.is_ok());
+
+    // Provider routes stay open: agents authenticate to their provider.
+    let provider = anonymous
+        .post(url("/openai/v1/responses"))
+        .json(&json!({"input":"hi"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(provider.status(), StatusCode::OK);
 }

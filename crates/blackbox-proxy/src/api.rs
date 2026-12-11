@@ -13,19 +13,30 @@ use axum::{
 };
 use blackbox_core::{Branch, Event, Session, SnapshotDiff, SnapshotManifest};
 use blackbox_store::Store;
+
+use crate::auth::ApiToken;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-pub fn routes(store: Store) -> Router {
-    Router::new()
+/// History API and live feed, behind `token`. `/auth` trades the printed
+/// dashboard link for a cookie.
+pub fn routes(store: Store, token: ApiToken) -> Router {
+    let api = Router::new()
         .route("/api/sessions", get(sessions).post(create_session))
         .route("/api/sessions/{id}/branches", get(branches))
         .route("/api/sessions/{id}/events", get(events).post(checkpoint))
         .route("/api/snapshots/{id}/diff", get(diff))
         .route("/api/sessions/{id}/rewind/{event_id}", post(rewind))
         .route("/ws", get(crate::ws::upgrade))
-        .layer(middleware::from_fn(check_origin))
-        .with_state(store)
+        .route_layer(middleware::from_fn_with_state(
+            token.clone(),
+            crate::auth::require,
+        ))
+        .with_state(store);
+    let login = Router::new()
+        .route("/auth", get(crate::auth::login))
+        .with_state(token);
+    api.merge(login).layer(middleware::from_fn(check_origin))
 }
 
 // Browser POSTs can mutate the local filesystem, and WS bypasses browser CORS.

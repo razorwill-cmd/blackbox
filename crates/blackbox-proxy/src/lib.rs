@@ -1,12 +1,14 @@
 //! Recorder REST API, live WebSocket feed, and streaming provider routes. Mount the returned router on an Axum server for
 //! the active recording branch. Upstream URLs are API roots, without "/v1".
 mod api;
+mod auth;
 mod capture;
 mod pricing;
 mod usage;
 mod ws;
 
 pub use api::routes as history_router;
+pub use auth::{ApiToken, TOKEN_FILE};
 use tokio_util::task::TaskTracker;
 
 use axum::{
@@ -88,8 +90,14 @@ struct Proxy {
 }
 
 /// Forward provider-prefixed requests to fixed origins, recording to `branch`.
-pub fn router(store: Store, branch: &Branch, upstreams: Upstreams<'_>) -> Result<Router, Error> {
-    Ok(RecordingProxy::new(upstreams)?.router(store, branch))
+/// The history API and live feed require `token`; provider routes do not.
+pub fn router(
+    store: Store,
+    branch: &Branch,
+    upstreams: Upstreams<'_>,
+    token: ApiToken,
+) -> Result<Router, Error> {
+    Ok(RecordingProxy::new(upstreams)?.router(store, branch, token))
 }
 
 /// A configured proxy and the background recording tasks it owns.
@@ -144,8 +152,8 @@ impl RecordingProxy {
         })
     }
 
-    pub fn router(&self, store: Store, branch: &Branch) -> Router {
-        let mut app = history_router(store.clone());
+    pub fn router(&self, store: Store, branch: &Branch, token: ApiToken) -> Router {
+        let mut app = history_router(store.clone(), token);
         for (provider, url) in &self.origins {
             let state = Proxy {
                 client: self.client.clone(),

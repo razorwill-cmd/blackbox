@@ -8,7 +8,7 @@ use axum::{
     response::Response,
 };
 use blackbox_core::{Event, EventKind, TokenUsage};
-use blackbox_proxy::{Upstreams, router};
+use blackbox_proxy::{ApiToken, Upstreams, router};
 use blackbox_store::Store;
 use reqwest::Client;
 use serde_json::json;
@@ -20,6 +20,8 @@ use tokio::{
     task::JoinSet,
     time::{sleep, timeout},
 };
+
+const TOKEN: &str = "test-token-0123456789abcdef0123456789";
 
 const LIMIT: Duration = Duration::from_secs(8);
 
@@ -98,6 +100,7 @@ async fn gated_stream(
             anthropic: &upstream,
             llama: &upstream,
         },
+        ApiToken::new(TOKEN),
     )
     .unwrap();
     let proxy = listen(app, &mut servers).await;
@@ -226,6 +229,7 @@ async fn compressed_json_status_headers_and_wire_bytes_survive_proxy() {
             anthropic: &upstream,
             llama: &upstream,
         },
+        ApiToken::new(TOKEN),
     )
     .unwrap();
     let proxy = listen(app, &mut servers).await;
@@ -282,6 +286,7 @@ async fn disconnect_records_partial_stream() {
             anthropic: &upstream,
             llama: &upstream,
         },
+        ApiToken::new(TOKEN),
     )
     .unwrap();
     let proxy = listen(app, &mut servers).await;
@@ -325,6 +330,7 @@ async fn failed_upstream_connection_preserves_incoming_request() {
             anthropic: &upstream,
             llama: &upstream,
         },
+        ApiToken::new(TOKEN),
     )
     .unwrap();
     let proxy = listen(app, &mut servers).await;
@@ -400,6 +406,7 @@ async fn checkpoint_precedes_tool_dispatch_and_can_rewind_the_tool_edit() {
             anthropic: &upstream,
             llama: &upstream,
         },
+        ApiToken::new(TOKEN),
     )
     .unwrap();
     let addr = listen(app, &mut servers).await;
@@ -479,6 +486,7 @@ async fn failed_pre_tool_checkpoint_stops_upstream_dispatch() {
             openai: &upstream,
             ..Default::default()
         },
+        ApiToken::new(TOKEN),
     )
     .unwrap();
     let addr = listen(app, &mut servers).await;
@@ -520,6 +528,7 @@ async fn oversized_bodies_pass_through_whole_but_record_only_their_size() {
             openai: &upstream,
             ..Default::default()
         },
+        ApiToken::new(TOKEN),
     )
     .unwrap();
     let addr = listen(app, &mut servers).await;
@@ -588,6 +597,7 @@ async fn inference_requests_over_the_cap_are_refused_before_dispatch() {
             anthropic: &upstream,
             ..Default::default()
         },
+        ApiToken::new(TOKEN),
     )
     .unwrap();
     let addr = format!("{}/anthropic/v1/messages", listen(app, &mut servers).await);
@@ -639,6 +649,7 @@ async fn many_concurrent_exchanges_all_record_with_bounded_finalizers() {
             openai: &upstream,
             ..Default::default()
         },
+        ApiToken::new(TOKEN),
     )
     .unwrap();
     let addr = listen(app, &mut servers).await;

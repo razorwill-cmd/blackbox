@@ -88,12 +88,17 @@ async fn main() -> Result<()> {
             })?;
             let listener =
                 tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await?;
-            let store = blackbox_store::Store::open(project).await?;
+            let store = blackbox_store::Store::open(&project).await?;
+            let token = blackbox_proxy::ApiToken::load_or_create(&project)
+                .context("could not read or create the API token")?;
             let (session, branch) = store.create_session("Proxy").await?;
             let app = proxy
-                .router(store, &branch)
+                .router(store, &branch, token.clone())
                 .fallback(axum::routing::get(assets::serve));
-            tracing::info!(address = %listener.local_addr()?, session_id = session.id, "Blackbox proxy listening");
+            let address = listener.local_addr()?;
+            tracing::info!(%address, session_id = session.id, "Blackbox proxy listening");
+            // The link signs the browser in; keep it out of shared logs.
+            println!("Dashboard: http://{address}/auth?token={}", token.as_str());
             let result = axum::serve(listener, app)
                 .with_graceful_shutdown(async {
                     let _ = tokio::signal::ctrl_c().await;

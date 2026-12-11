@@ -368,6 +368,7 @@ dependencies = [
  "brotli",
  "flate2",
  "futures-util",
+ "getrandom 0.3.4",
  "reqwest",
  "serde",
  "serde_json",

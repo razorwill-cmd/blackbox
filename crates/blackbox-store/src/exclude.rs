@@ -40,21 +40,17 @@ pub const DEFAULT_EXCLUSIONS: &[&str] = &[
     "secrets.json",
 ];
 
-/// Build the active policy. An unreadable or invalid `.blackboxignore` is an
-/// error, so a typo never silently captures files the user meant to exclude.
-pub(crate) fn policy(root: &Path) -> Result<Gitignore> {
-    let mut builder = GitignoreBuilder::new(root);
-    for line in DEFAULT_EXCLUSIONS {
-        builder
-            .add_line(None, line)
-            .map_err(|e| Error::Invalid(format!("built-in exclusion {line}: {e}")))?;
-    }
+/// The exclusion rules in effect: the built-in patterns, then the lines of
+/// the root `.blackboxignore`. An unreadable file is an error, so a typo
+/// never silently captures files the user meant to exclude.
+pub(crate) fn rules(root: &Path) -> Result<Vec<String>> {
+    let mut rules: Vec<String> = DEFAULT_EXCLUSIONS.iter().map(|s| (*s).to_owned()).collect();
     let path = root.join(IGNORE_FILE);
     match fs::symlink_metadata(&path) {
         Ok(meta) if meta.is_file() => {
-            if let Some(error) = builder.add(&path) {
-                return Err(Error::Invalid(format!("{IGNORE_FILE}: {error}")));
-            }
+            let text = fs::read_to_string(&path)
+                .map_err(|e| Error::Invalid(format!("{IGNORE_FILE}: {e}")))?;
+            rules.extend(text.lines().map(str::to_owned));
         }
         Ok(_) => {
             return Err(Error::Invalid(format!(
@@ -64,9 +60,28 @@ pub(crate) fn policy(root: &Path) -> Result<Gitignore> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(e.into()),
     }
+    Ok(rules)
+}
+
+/// Compile rules from [`rules`], now or as a snapshot recorded them. Blank
+/// lines and comments are ignored, as in `.gitignore`.
+pub(crate) fn compile(root: &Path, rules: &[String]) -> Result<Gitignore> {
+    let mut builder = GitignoreBuilder::new(root);
+    for line in rules {
+        builder
+            .add_line(None, line)
+            .map_err(|e| Error::Invalid(format!("{IGNORE_FILE}: {e}")))?;
+    }
     builder
         .build()
         .map_err(|e| Error::Invalid(format!("{IGNORE_FILE}: {e}")))
+}
+
+/// The active rules and their compiled policy. An invalid pattern is an error.
+pub(crate) fn policy(root: &Path) -> Result<(Vec<String>, Gitignore)> {
+    let rules = rules(root)?;
+    let policy = compile(root, &rules)?;
+    Ok((rules, policy))
 }
 
 /// Whether a project-relative path, or any of its parent directories, is excluded.

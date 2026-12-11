@@ -299,7 +299,7 @@ fn RestorePanel(
                         }}</p>
                         {(!protected.is_empty()).then(|| view!{<div class="banner">
                             <span><b>{format!("Protected: {}. ", recovery::paths(protected.len()))}</b>
-                            "Your exclusions cover these, so the restore leaves them exactly as they are now: "
+                            "Exclusions cover these, now or when the snapshot was taken, so the restore leaves them exactly as they are: "
                             <code>{protected.iter().take(20).cloned().collect::<Vec<_>>().join(", ")}</code>
                             {(protected.len() > 20).then(|| format!(" and {} more", protected.len() - 20))}</span></div>})}
                         {(total > 0).then(|| view!{<ul class="change-list">

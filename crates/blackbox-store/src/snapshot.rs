@@ -22,6 +22,8 @@ struct Workspace {
     /// Exclusions read once, before any change, and used for the whole
     /// operation, even if a restore rewrites `.blackboxignore`.
     policy: Gitignore,
+    /// The rules `policy` was compiled from, recorded with each capture.
+    rules: Vec<String>,
     _lock: File,
 }
 
@@ -42,17 +44,18 @@ impl Workspace {
         .await??;
         let lock = exclusive_lock(state.join("workspace.lock")).await?;
         // Read under the lock, so a concurrent restore cannot swap it mid-read.
-        let policy = if exclusions {
+        let (rules, policy) = if exclusions {
             let root = root.clone();
             tokio::task::spawn_blocking(move || exclude::policy(&root)).await??
         } else {
-            Gitignore::empty()
+            (Vec::new(), Gitignore::empty())
         };
         Ok(Self {
             root,
             state,
             objects,
             policy,
+            rules,
             _lock: lock,
         })
     }
@@ -186,6 +189,7 @@ impl Store {
             }
             keep
         });
+        let captured = captured_policy(&ws, &target)?;
         let current = tokio::task::spawn_blocking(move || walk_manifest(&ws, None)).await??;
         let mut preview = RestorePreview {
             snapshot_id: id.to_owned(),
@@ -200,7 +204,17 @@ impl Store {
         for path in keys {
             let change = match (current.entries.get(path), target.entries.get(path)) {
                 (None, Some(_)) => ChangeKind::Added,
-                (Some(_), None) => ChangeKind::Deleted,
+                (Some(entry), None) => {
+                    let is_dir = matches!(entry, SnapshotEntry::Directory);
+                    if captured
+                        .as_ref()
+                        .is_some_and(|rules| exclude::excluded(rules, Path::new(path), is_dir))
+                    {
+                        preview.protected.push(path.clone());
+                        continue;
+                    }
+                    ChangeKind::Deleted
+                }
                 (Some(now), Some(then)) if now != then => ChangeKind::Modified,
                 _ => {
                     preview.unchanged += 1;
@@ -212,6 +226,7 @@ impl Store {
                 change,
             });
         }
+        preview.protected.sort();
         Ok(preview)
     }
 
@@ -334,7 +349,10 @@ fn capture(ws: &Workspace) -> Result<SnapshotManifest> {
 /// Describe the workspace as `capture` would, hashing file contents without
 /// storing them. With `objects`, new contents are written as blobs.
 fn walk_manifest(ws: &Workspace, objects: Option<&Path>) -> Result<SnapshotManifest> {
-    let mut manifest = SnapshotManifest::default();
+    let mut manifest = SnapshotManifest {
+        exclusions: Some(ws.rules.clone()),
+        ..SnapshotManifest::default()
+    };
     for (relative, kind) in ws.visible()? {
         let path = ws.root.join(&relative);
         let entry = if kind.is_dir() {
@@ -614,9 +632,10 @@ fn apply(
     manifest: &SnapshotManifest,
     staged: &Path,
     safety: &SnapshotManifest,
-    scope: Option<&[PathBuf]>,
+    kept: Kept<'_>,
     changes: &mut Changes,
 ) -> Result<()> {
+    let scope = kept.scope;
     // Every parent directory sorts before its children. Replace a symlink
     // parent with a real directory before accessing any path beneath it.
     for (key, entry) in &manifest.entries {
@@ -658,6 +677,9 @@ fn apply(
         if !selected(&relative, scope)
             || manifest.entries.contains_key(&key)
             || !safety.entries.contains_key(&key)
+            || kept
+                .captured
+                .is_some_and(|rules| exclude::excluded(rules, &relative, kind.is_dir()))
         {
             continue;
         }
@@ -667,6 +689,24 @@ fn apply(
         }
     }
     Ok(())
+}
+
+/// What a restore's deletion pass must leave alone.
+#[derive(Clone, Copy)]
+struct Kept<'a> {
+    /// Only these paths, when a restore is selective.
+    scope: Option<&'a [PathBuf]>,
+    /// Paths the target snapshot's own exclusion rules kept out of it.
+    captured: Option<&'a Gitignore>,
+}
+
+/// The exclusion policy the snapshot was taken under, when it recorded one.
+fn captured_policy(ws: &Workspace, manifest: &SnapshotManifest) -> Result<Option<Gitignore>> {
+    manifest
+        .exclusions
+        .as_deref()
+        .map(|rules| exclude::compile(&ws.root, rules))
+        .transpose()
 }
 
 fn selected(relative: &Path, scope: Option<&[PathBuf]>) -> bool {
@@ -693,6 +733,9 @@ fn restore_locked(
     safety: &SnapshotManifest,
     scope: Option<&[PathBuf]>,
 ) -> Result<()> {
+    // Paths the snapshot's own rules excluded were never captured, so their
+    // absence from it says nothing: they are kept, not deleted.
+    let captured = captured_policy(ws, &manifest)?;
     // Excluded paths are protected: never written, replaced or deleted, even
     // when an older snapshot captured them before they were excluded.
     manifest.entries.retain(|key, entry| {
@@ -713,7 +756,11 @@ fn restore_locked(
         backups: TempDir::new_in(&ws.state)?,
         undo: Vec::new(),
     };
-    if let Err(error) = apply(ws, &manifest, staged.path(), safety, scope, &mut changes) {
+    let kept = Kept {
+        scope,
+        captured: captured.as_ref(),
+    };
+    if let Err(error) = apply(ws, &manifest, staged.path(), safety, kept, &mut changes) {
         changes.rollback()?;
         return Err(error);
     }

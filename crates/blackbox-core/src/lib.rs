@@ -79,6 +79,12 @@ pub struct TokenUsage {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SnapshotManifest {
     pub entries: BTreeMap<String, SnapshotEntry>,
+    /// The exclusion rules in effect when the snapshot was taken: built-in
+    /// patterns, then `.blackboxignore` lines. A restore never deletes a path
+    /// these excluded, since the snapshot could not have captured it. `None`
+    /// for snapshots recorded before rules were kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exclusions: Option<Vec<String>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -289,8 +295,8 @@ pub struct RestoreChange {
 pub struct RestorePreview {
     pub snapshot_id: String,
     pub changes: Vec<RestoreChange>,
-    /// Paths in the snapshot that the current exclusions protect. A restore
-    /// leaves them exactly as they are now.
+    /// Paths the restore leaves exactly as they are now: ones the current
+    /// exclusions cover, and ones the snapshot's own exclusions kept out of it.
     pub protected: Vec<String>,
     /// Paths that already match the snapshot.
     pub unchanged: u64,

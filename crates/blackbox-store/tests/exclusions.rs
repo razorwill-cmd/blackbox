@@ -181,3 +181,59 @@ async fn an_invalid_ignore_file_stops_capture_instead_of_capturing_secrets() -> 
     store.collect_garbage(None, true).await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn undoing_a_restore_keeps_files_its_safety_snapshot_excluded() -> Result<()> {
+    let tmp = tempdir()?;
+    let root = tmp.path();
+    let store = Store::open(root).await?;
+    write(root, "app.txt", "checkpointed");
+    let checkpoint = store.snapshot_workspace().await?;
+
+    // Exclude notes.txt, then restore the checkpoint, which has no
+    // .blackboxignore. The safety snapshot cannot contain notes.txt.
+    write(root, "app.txt", "later edit");
+    write(root, "notes.txt", "private notes");
+    write(root, ".blackboxignore", "notes.txt\n");
+    let safety = store.restore_workspace(&checkpoint, None).await?;
+    assert!(!root.join(".blackboxignore").exists());
+    assert_eq!(fs::read_to_string(root.join("notes.txt"))?, "private notes");
+    let safety = store.load_snapshot(&safety.snapshot_id).await?;
+    assert!(!safety.entries.contains_key("notes.txt"));
+    let rules = safety.exclusions.as_deref().unwrap_or_default();
+    assert!(rules.iter().any(|r| r == "notes.txt"));
+    assert!(
+        rules.iter().any(|r| r == ".env"),
+        "built-in rules are kept too"
+    );
+
+    // Undo. Nothing excludes notes.txt now, but the safety snapshot's own
+    // rules did, so its absence there is no reason to delete it.
+    let id = store.save_snapshot(&safety).await?;
+    let preview = store.restore_preview(&id).await?;
+    assert_eq!(preview.protected, ["notes.txt"]);
+    assert!(preview.changes.iter().all(|c| c.path != "notes.txt"));
+    store.restore_workspace(&safety, None).await?;
+    assert_eq!(fs::read_to_string(root.join("notes.txt"))?, "private notes");
+    assert_eq!(fs::read_to_string(root.join("app.txt"))?, "later edit");
+    assert_eq!(
+        fs::read_to_string(root.join(".blackboxignore"))?,
+        "notes.txt\n"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn snapshots_without_recorded_rules_restore_as_before() -> Result<()> {
+    let tmp = tempdir()?;
+    let root = tmp.path();
+    let store = Store::open(root).await?;
+    write(root, "app.txt", "checkpointed");
+    let mut old = store.snapshot_workspace().await?;
+    // As recorded by an earlier release.
+    old.exclusions = None;
+    write(root, "notes.txt", "created later");
+    store.restore_workspace(&old, None).await?;
+    assert!(!root.join("notes.txt").exists());
+    Ok(())
+}

@@ -36,34 +36,70 @@ impl ApiToken {
     }
 
     /// Read `<project>/.blackbox/api-token`, creating it with a fresh random
-    /// token (owner-only permissions on Unix) if it does not exist yet. The
-    /// token is reused across restarts so dashboard sign-ins survive them.
+    /// token if it does not exist yet. The token is reused across restarts so
+    /// dashboard sign-ins survive them.
+    ///
+    /// A new token is written to a private temporary file and published with a
+    /// hard link, which fails if the file already exists. Readers therefore
+    /// never see a partial token, and simultaneous starts agree on one winner.
+    /// An existing token must be a regular file; on Unix its permissions are
+    /// tightened to owner-only.
     pub fn load_or_create(project: &Path) -> io::Result<Self> {
-        let path = project.join(".blackbox").join(TOKEN_FILE);
-        match fs::read_to_string(&path) {
-            Ok(text) if valid(text.trim()) => return Ok(Self::new(text.trim())),
-            Ok(_) => fs::remove_file(&path)?,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
+        let dir = project.join(".blackbox");
+        let path = dir.join(TOKEN_FILE);
+        if let Some(token) = Self::read_existing(&path)? {
+            return Ok(token);
         }
-        let mut bytes = [0u8; 32];
-        getrandom::fill(&mut bytes).map_err(io::Error::other)?;
-        let token: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+        let token = random_hex()?;
+        let temp = dir.join(format!("{TOKEN_FILE}.{}.tmp", random_hex()?));
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        match options.open(&path) {
-            Ok(mut file) => {
-                file.write_all(token.as_bytes())?;
-                file.sync_all()?;
-                Ok(Self::new(token))
+        let written = options.open(&temp).and_then(|mut file| {
+            file.write_all(token.as_bytes())?;
+            file.sync_all()
+        });
+        let published = written.and_then(|()| match fs::hard_link(&temp, &path) {
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+            other => other.map(|()| true),
+        });
+        let _ = fs::remove_file(&temp);
+        if published? {
+            return Ok(Self::new(token));
+        }
+        // Another process published first. Its file is complete: use it.
+        Self::read_existing(&path)?
+            .ok_or_else(|| io::Error::other(format!("{} is not a valid token", path.display())))
+    }
+
+    fn read_existing(path: &Path) -> io::Result<Option<Self>> {
+        let meta = match fs::symlink_metadata(path) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        if !meta.file_type().is_file() {
+            return Err(io::Error::other(format!(
+                "{} must be a regular file, not a link or directory",
+                path.display()
+            )));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if meta.permissions().mode() & 0o077 != 0 {
+                fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
             }
-            // Another process created it first: use theirs.
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                Ok(Self::new(fs::read_to_string(&path)?.trim()))
-            }
-            Err(error) => Err(error),
+        }
+        let text = fs::read_to_string(path)?;
+        if valid(text.trim()) {
+            Ok(Some(Self::new(text.trim())))
+        } else {
+            Err(io::Error::other(format!(
+                "{} does not hold a valid token; delete it to create a new one",
+                path.display()
+            )))
         }
     }
 
@@ -78,11 +114,20 @@ impl ApiToken {
     }
 }
 
+fn random_hex() -> io::Result<String> {
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes).map_err(io::Error::other)?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
+
 fn valid(token: &str) -> bool {
     token.len() >= 32 && token.bytes().all(|b| b.is_ascii_alphanumeric())
 }
 
+const COOKIE_PREFIX: &str = "blackbox_token_";
+
 /// Cookies are shared across ports on one host, so each port gets its own name.
+/// That avoids collisions between recorders; it is not isolation.
 fn cookie_name(headers: &HeaderMap) -> String {
     let port = headers
         .get(header::HOST)
@@ -90,7 +135,7 @@ fn cookie_name(headers: &HeaderMap) -> String {
         .and_then(|h| h.rsplit_once(':'))
         .and_then(|(_, port)| port.parse::<u16>().ok())
         .unwrap_or(80);
-    format!("blackbox_token_{port}")
+    format!("{COOKIE_PREFIX}{port}")
 }
 
 fn presented(headers: &HeaderMap) -> Vec<&str> {
@@ -113,6 +158,39 @@ fn presented(headers: &HeaderMap) -> Vec<&str> {
         }
     }
     found
+}
+
+/// Remove Blackbox sign-in cookies (for any port) and a Bearer header that
+/// carries this recorder's token. Provider keys and other cookies pass through.
+pub(crate) fn strip_local_credentials(headers: &mut HeaderMap, token: &ApiToken) {
+    let kept: Vec<String> = headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|value| {
+            let pairs: Vec<&str> = value
+                .to_str()
+                .ok()?
+                .split(';')
+                .map(str::trim)
+                .filter(|pair| !pair.is_empty() && !pair.starts_with(COOKIE_PREFIX))
+                .collect();
+            (!pairs.is_empty()).then(|| pairs.join("; "))
+        })
+        .collect();
+    headers.remove(header::COOKIE);
+    for value in kept {
+        if let Ok(value) = value.parse() {
+            headers.append(header::COOKIE, value);
+        }
+    }
+    let ours = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|h| h.to_str().ok())
+        .and_then(|h| h.strip_prefix("Bearer "))
+        .is_some_and(|bearer| token.matches(bearer.trim()));
+    if ours {
+        headers.remove(header::AUTHORIZATION);
+    }
 }
 
 pub(crate) async fn require(
@@ -187,6 +265,59 @@ mod tests {
                 fs::metadata(path).unwrap().permissions().mode() & 0o777,
                 0o600
             );
+        }
+    }
+
+    #[test]
+    fn simultaneous_starts_agree_on_one_complete_token() {
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir(root.path().join(".blackbox")).unwrap();
+        let tokens: Vec<String> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..16)
+                .map(|_| scope.spawn(|| ApiToken::load_or_create(root.path()).unwrap()))
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap().as_str().to_owned())
+                .collect()
+        });
+        assert!(tokens.iter().all(|t| t == &tokens[0] && t.len() == 64));
+        // No temporary files are left behind.
+        let names: Vec<_> = fs::read_dir(root.path().join(".blackbox"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, [TOKEN_FILE]);
+    }
+
+    #[test]
+    fn unsafe_or_invalid_token_files_are_refused_or_tightened() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join(".blackbox");
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join(TOKEN_FILE);
+        fs::write(&path, "short").unwrap();
+        assert!(ApiToken::load_or_create(root.path()).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "short");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let token = "a".repeat(64);
+            fs::write(&path, &token).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+            assert_eq!(
+                ApiToken::load_or_create(root.path()).unwrap().as_str(),
+                token
+            );
+            assert_eq!(
+                fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            fs::remove_file(&path).unwrap();
+            let target = dir.join("elsewhere");
+            fs::write(&target, &token).unwrap();
+            std::os::unix::fs::symlink(&target, &path).unwrap();
+            assert!(ApiToken::load_or_create(root.path()).is_err());
         }
     }
 

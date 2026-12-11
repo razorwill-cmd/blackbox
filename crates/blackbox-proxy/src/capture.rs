@@ -213,10 +213,29 @@ impl Collected {
                     bytes
                 }
             };
-            let (body, usage) = inspect(bytes, &http, provider);
-            Ok((body, usage, http))
+            let inspected = inspect(bytes, &http, provider);
+            Ok((inspected.body, inspected.usage, http))
         })
         .await?
+    }
+}
+
+/// What the recorder made of a body. `body` is only for display; safety
+/// decisions use `json`, which is true only when the decoded bytes parsed as
+/// JSON. A placeholder or base64 body never counts as inspected.
+pub(super) struct Inspection {
+    pub body: Value,
+    pub usage: Option<TokenUsage>,
+    pub json: bool,
+}
+
+impl Inspection {
+    fn opaque(body: Value) -> Self {
+        Self {
+            body,
+            usage: None,
+            json: false,
+        }
     }
 }
 
@@ -224,14 +243,14 @@ pub(super) fn inspect(
     bytes: Vec<u8>,
     http: &HttpMetadata,
     provider: Option<Provider>,
-) -> (Value, Option<TokenUsage>) {
+) -> Inspection {
     let wire = bytes.len() as u64;
     let bytes = match decode(bytes, http.content_encoding.as_deref()) {
         Ok(bytes) => bytes,
-        Err(Undecoded::Raw(raw)) => return (binary(&raw), None),
+        Err(Undecoded::Raw(raw)) => return Inspection::opaque(binary(&raw)),
         Err(Undecoded::TooLarge) => {
             let reason = "decoded body exceeds the 64 MiB recording limit";
-            return (json!({"omitted": reason, "bytes": wire}), None);
+            return Inspection::opaque(json!({"omitted": reason, "bytes": wire}));
         }
     };
     let sse = http
@@ -241,16 +260,24 @@ pub(super) fn inspect(
         .is_some_and(|s| s.trim().eq_ignore_ascii_case("text/event-stream"));
     if !sse && let Ok(body) = serde_json::from_slice(&bytes) {
         let usage = provider.and_then(|p| usage::from_json(p, &body));
-        return (body, usage);
+        return Inspection {
+            body,
+            usage,
+            json: true,
+        };
     }
     match String::from_utf8(bytes) {
         Ok(text) => {
             let usage = provider
                 .filter(|_| sse)
                 .and_then(|p| usage::from_sse(p, &text));
-            (Value::String(text), usage)
+            Inspection {
+                body: Value::String(text),
+                usage,
+                json: false,
+            }
         }
-        Err(err) => (binary(err.as_bytes()), None),
+        Err(err) => Inspection::opaque(binary(err.as_bytes())),
     }
 }
 
@@ -326,13 +353,17 @@ mod tests {
         let wire = gz.finish().unwrap();
         let bytes = wire.len() as u64;
         assert!(bytes < 1024 * 1024);
-        let (body, usage) = inspect(wire, &http(Some("gzip")), None);
-        assert_eq!(body["bytes"], bytes);
-        assert!(body["omitted"].as_str().unwrap().contains("decoded"));
-        assert!(usage.is_none());
+        let bomb = inspect(wire, &http(Some("gzip")), None);
+        assert_eq!(bomb.body["bytes"], bytes);
+        assert!(bomb.body["omitted"].as_str().unwrap().contains("decoded"));
+        assert!(bomb.usage.is_none() && !bomb.json);
         // Encodings stacked deeper than the limit are kept raw, not decoded.
-        let (body, _) = inspect(b"{}".to_vec(), &http(Some("gzip, gzip, gzip, gzip")), None);
-        assert_eq!(body["encoding"], "base64");
+        let deep = inspect(b"{}".to_vec(), &http(Some("gzip, gzip, gzip, gzip")), None);
+        assert_eq!(deep.body["encoding"], "base64");
+        assert!(!deep.json);
+        // A JSON body that merely looks like a placeholder still counts as JSON.
+        let lookalike = inspect(br#"{"omitted":"x","bytes":1}"#.to_vec(), &http(None), None);
+        assert!(lookalike.json);
     }
 
     #[tokio::test]

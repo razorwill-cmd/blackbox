@@ -87,6 +87,7 @@ struct Proxy {
     store: Store,
     session_id: i64,
     branch_id: i64,
+    token: ApiToken,
 }
 
 /// Forward provider-prefixed requests to fixed origins, recording to `branch`.
@@ -153,7 +154,7 @@ impl RecordingProxy {
     }
 
     pub fn router(&self, store: Store, branch: &Branch, token: ApiToken) -> Router {
-        let mut app = history_router(store.clone(), token);
+        let mut app = history_router(store.clone(), token.clone());
         for (provider, url) in &self.origins {
             let state = Proxy {
                 client: self.client.clone(),
@@ -165,6 +166,7 @@ impl RecordingProxy {
                 store: store.clone(),
                 session_id: branch.session_id,
                 branch_id: branch.id,
+                token: token.clone(),
             };
             app = app.nest(
                 &format!("/{}", provider.name()),
@@ -341,11 +343,8 @@ fn generation_endpoint(path: &str) -> bool {
 }
 
 fn tools_enabled(request: &Value) -> bool {
-    // An uninspectable inference payload may still contain tool declarations.
-    if !request.is_object()
-        || (request.get("encoding").and_then(Value::as_str) == Some("base64")
-            && request.get("data").is_some())
-    {
+    // Parsed JSON that is not an object is not a request we understand.
+    if !request.is_object() {
         return true;
     }
     let choice = request
@@ -375,6 +374,8 @@ async fn forward(State(proxy): State<Proxy>, request: Request) -> Response {
     let path = parts.uri.path_and_query().map_or("/", |v| v.as_str());
     let mut headers = end_to_end(parts.headers);
     headers.remove(header::HOST);
+    // Blackbox's own credentials are for this machine, never for a provider.
+    auth::strip_local_credentials(&mut headers, &proxy.token);
     // Concatenating the stripped absolute path keeps even "//host" on the
     // configured origin. URL::join would interpret it as a new authority.
     let mut builder = proxy
@@ -408,13 +409,14 @@ async fn forward(State(proxy): State<Proxy>, request: Request) -> Response {
         let bytes = Bytes::from(buffer);
         http.complete = true;
         let oversized = bytes.len() as u64 > RECORD_LIMIT;
-        let (value, http) = if oversized {
-            (capture::omitted(bytes.len() as u64), http)
+        // `inspected` is true only for a body decoded and parsed as JSON.
+        let (value, inspected, http) = if oversized {
+            (capture::omitted(bytes.len() as u64), false, http)
         } else {
             let raw = bytes.clone();
             let Ok(inspected) = tokio::task::spawn_blocking(move || {
-                let (value, _) = capture::inspect(raw.to_vec(), &http, None);
-                (value, http)
+                let inspection = capture::inspect(raw.to_vec(), &http, None);
+                (inspection.body, inspection.json, http)
             })
             .await
             else {
@@ -423,8 +425,8 @@ async fn forward(State(proxy): State<Proxy>, request: Request) -> Response {
             inspected
         };
         drop(buffering);
-        // A body too large to record cannot be checked for tools: checkpoint anyway.
-        let snapshot = if oversized || tools_enabled(&value) {
+        // A body that could not be decoded and parsed may declare tools: checkpoint anyway.
+        let snapshot = if !inspected || tools_enabled(&value) {
             match proxy
                 .store
                 .checkpoint(proxy.session_id, proxy.branch_id, "pre_tool_call")
@@ -474,7 +476,9 @@ async fn forward(State(proxy): State<Proxy>, request: Request) -> Response {
     let (status, headers, response_body, capture) = match builder.headers(headers).send().await {
         Ok(upstream) => {
             let status = upstream.status();
-            let headers = end_to_end(upstream.headers().clone());
+            let mut headers = end_to_end(upstream.headers().clone());
+            // A provider must not set cookies on the dashboard's origin.
+            headers.remove(header::SET_COOKIE);
             let empty = parts.method == Method::HEAD
                 || status == StatusCode::NOT_MODIFIED
                 || status == StatusCode::NO_CONTENT;

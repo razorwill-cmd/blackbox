@@ -4,7 +4,7 @@ use axum::{
     Router,
     body::{Body, Bytes},
     extract::Request,
-    http::{HeaderValue, StatusCode, header},
+    http::{HeaderName, HeaderValue, StatusCode, header},
     response::Response,
 };
 use blackbox_core::{Event, EventKind, TokenUsage};
@@ -669,4 +669,162 @@ async fn many_concurrent_exchanges_all_record_with_bounded_finalizers() {
     })
     .await
     .expect("recorder stalled under concurrent exchanges");
+}
+
+/// Send one inference body and report whether a pre-tool checkpoint existed
+/// when the upstream received it, plus the bytes the upstream received.
+async fn checkpointed_before_dispatch(body: Vec<u8>, encoding: Option<&str>) -> (bool, Vec<u8>) {
+    let root = tempdir().unwrap();
+    let store = Store::open(root.path()).await.unwrap();
+    let (session, branch) = store.create_session("inspect").await.unwrap();
+    let mut servers = JoinSet::new();
+    let seen = Arc::new(std::sync::Mutex::new(None));
+    let (recorder, observed) = (store.clone(), seen.clone());
+    let upstream = listen(
+        Router::new().fallback(move |request: Request| {
+            let (store, seen) = (recorder.clone(), observed.clone());
+            async move {
+                let snapshots = store.events(session.id).await.unwrap();
+                let checkpointed = snapshots
+                    .iter()
+                    .any(|e| matches!(e.kind, EventKind::Snapshot));
+                let bytes = axum::body::to_bytes(request.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                *seen.lock().unwrap() = Some((checkpointed, bytes.to_vec()));
+                Response::new(Body::from("{}"))
+            }
+        }),
+        &mut servers,
+    )
+    .await;
+    let app = router(
+        store.clone(),
+        &branch,
+        Upstreams {
+            anthropic: &upstream,
+            ..Default::default()
+        },
+        ApiToken::new(TOKEN),
+    )
+    .unwrap();
+    let addr = listen(app, &mut servers).await;
+    let mut request = Client::new()
+        .post(format!("{addr}/anthropic/v1/messages"))
+        .header("content-type", "application/json")
+        .body(body);
+    if let Some(encoding) = encoding {
+        request = request.header("content-encoding", encoding);
+    }
+    assert_eq!(request.send().await.unwrap().status(), StatusCode::OK);
+    seen.lock()
+        .unwrap()
+        .take()
+        .expect("upstream was not called")
+}
+
+#[tokio::test]
+async fn uninspectable_inference_requests_are_checkpointed_before_dispatch() {
+    let gzip = |bytes: &[u8]| {
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        gz.write_all(bytes).unwrap();
+        gz.finish().unwrap()
+    };
+    // A tool-free request whose decoded size exceeds the recording limit.
+    let mut huge = br#"{"model":"m","pad":""#.to_vec();
+    huge.resize(65 * 1024 * 1024, b'q');
+    huge.extend_from_slice(br#""}"#);
+    let bomb = gzip(&huge);
+    let tool_free = br#"{"model":"m","messages":[]}"#;
+    let cases: [(&str, Vec<u8>, Option<&str>, bool); 7] = [
+        ("decoded past the limit", bomb, Some("gzip"), true),
+        ("malformed JSON", br#"{"model":"#.to_vec(), None, true),
+        ("empty body", Vec::new(), None, true),
+        (
+            "unknown encoding",
+            tool_free.to_vec(),
+            Some("x-custom"),
+            true,
+        ),
+        ("corrupt gzip", b"not gzip".to_vec(), Some("gzip"), true),
+        ("tool-free gzip", gzip(tool_free), Some("gzip"), false),
+        ("tool-free JSON", tool_free.to_vec(), None, false),
+    ];
+    for (name, body, encoding, expected) in cases {
+        let (checkpointed, received) = checkpointed_before_dispatch(body.clone(), encoding).await;
+        assert_eq!(checkpointed, expected, "{name}");
+        assert_eq!(received, body, "{name}: body must be forwarded unchanged");
+    }
+}
+
+#[tokio::test]
+async fn blackbox_credentials_never_reach_the_provider() {
+    let root = tempdir().unwrap();
+    let store = Store::open(root.path()).await.unwrap();
+    let (_, branch) = store.create_session("credentials").await.unwrap();
+    let mut servers = JoinSet::new();
+    let upstream = listen(
+        Router::new().fallback(|request: Request| async move {
+            let show = |name| {
+                request
+                    .headers()
+                    .get_all(name)
+                    .iter()
+                    .map(|v| v.to_str().unwrap().to_owned())
+                    .collect::<Vec<_>>()
+            };
+            let body = json!({
+                "cookie": show(header::COOKIE),
+                "authorization": show(header::AUTHORIZATION),
+                "x-api-key": show(HeaderName::from_static("x-api-key")),
+            });
+            Response::builder()
+                .header("set-cookie", format!("blackbox_token_1={TOKEN}"))
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap()
+        }),
+        &mut servers,
+    )
+    .await;
+    let app = router(
+        store,
+        &branch,
+        Upstreams {
+            anthropic: &upstream,
+            ..Default::default()
+        },
+        ApiToken::new(TOKEN),
+    )
+    .unwrap();
+    let addr = listen(app, &mut servers).await;
+    let send = |auth: String| {
+        Client::new()
+            .get(format!("{addr}/anthropic/v1/models"))
+            .header(
+                "cookie",
+                format!("blackbox_token_8787={TOKEN}; theme=dark; blackbox_token_9=stale"),
+            )
+            .header("x-api-key", "sk-ant-provider")
+            .header("authorization", auth)
+            .send()
+    };
+
+    // The recorder's own token in Authorization and every Blackbox cookie are removed.
+    let response = send(format!("Bearer {TOKEN}")).await.unwrap();
+    assert!(response.headers().get("set-cookie").is_none());
+    let seen: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(seen["cookie"], json!(["theme=dark"]));
+    assert_eq!(seen["authorization"], json!([]));
+    assert_eq!(seen["x-api-key"], json!(["sk-ant-provider"]));
+
+    // A provider key in Authorization is forwarded untouched.
+    let seen: serde_json::Value = send("Bearer sk-provider".into())
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(seen["authorization"], json!(["Bearer sk-provider"]));
+    assert!(!seen.to_string().contains(TOKEN));
 }

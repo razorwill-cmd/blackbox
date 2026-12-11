@@ -40,6 +40,10 @@ enum Command {
         #[arg(long, value_name = "MIB", default_value_t = 512,
               value_parser = clap::value_parser!(u64).range(128..=1 << 20))]
         memory_budget: u64,
+        /// Store request and response bodies exactly as sent. By default,
+        /// known credential formats are replaced with [REDACTED] before storage.
+        #[arg(long)]
+        no_redact: bool,
     },
     /// Serve the project's checkpoints over MCP on stdin and stdout.
     Mcp {
@@ -87,6 +91,7 @@ async fn main() -> Result<()> {
             anthropic_upstream,
             llama_upstream,
             memory_budget,
+            no_redact,
         } => {
             let proxy = blackbox_proxy::RecordingProxy::new(blackbox_proxy::Upstreams {
                 openai: &openai_upstream,
@@ -94,6 +99,11 @@ async fn main() -> Result<()> {
                 llama: &llama_upstream,
             })?
             .with_memory_budget(memory_budget << 20);
+            let proxy = if no_redact {
+                proxy.without_redaction()
+            } else {
+                proxy
+            };
             let listener =
                 tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await?;
             let store = blackbox_store::Store::open(&project).await?;

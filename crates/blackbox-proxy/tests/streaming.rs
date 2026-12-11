@@ -934,3 +934,86 @@ async fn a_full_memory_budget_refuses_uploads_and_reports_itself() {
     .expect("budget was not released");
     proxy.finish().await;
 }
+
+#[tokio::test]
+async fn credentials_reach_the_provider_but_are_masked_in_history() {
+    const KEY: &str = "sk-ant-api03-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789";
+    const GOOGLE: &str = "AIzaSyA-0123456789abcdefghijklmnopqrstu";
+    for redact in [true, false] {
+        let root = tempdir().unwrap();
+        let store = Store::open(root.path()).await.unwrap();
+        let (session, branch) = store.create_session("redact").await.unwrap();
+        let mut servers = JoinSet::new();
+        let received = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = received.clone();
+        let upstream = listen(
+            Router::new().fallback(move |request: Request| {
+                let seen = seen.clone();
+                async move {
+                    let query = request.uri().query().unwrap_or("").to_owned();
+                    let body = axum::body::to_bytes(request.into_body(), 1 << 20)
+                        .await
+                        .unwrap();
+                    seen.lock().unwrap().push((query, body));
+                    axum::Json(json!({
+                        "content": [{"type": "text", "text": format!("your key is {KEY}")}],
+                        "usage": {"input_tokens": 3, "output_tokens": 4}
+                    }))
+                }
+            }),
+            &mut servers,
+        )
+        .await;
+        let proxy = blackbox_proxy::RecordingProxy::new(Upstreams {
+            anthropic: &upstream,
+            ..Default::default()
+        })
+        .unwrap();
+        let proxy = if redact {
+            proxy
+        } else {
+            proxy.without_redaction()
+        };
+        let app = proxy.router(store.clone(), &branch, ApiToken::new(TOKEN));
+        let base = listen(app, &mut servers).await;
+        let request = json!({
+            "model": "claude-opus-5-5",
+            "messages": [{"role": "user", "content": format!("export ANTHROPIC_API_KEY={KEY}")}]
+        });
+        let reply = Client::new()
+            .post(format!("{base}/anthropic/v1/messages?key={GOOGLE}"))
+            .json(&request)
+            .send()
+            .await
+            .unwrap();
+        // The client still gets the provider's exact answer.
+        assert!(reply.text().await.unwrap().contains(KEY));
+        let recorded = events(&store, session.id).await;
+        proxy.finish().await;
+        // The provider always gets the request exactly as sent.
+        let (query, body) = received.lock().unwrap().pop().unwrap();
+        assert_eq!(query, format!("key={GOOGLE}"));
+        assert!(String::from_utf8_lossy(&body).contains(KEY));
+
+        let stored = serde_json::to_string(&recorded).unwrap();
+        assert_eq!(stored.contains(KEY), !redact, "{stored}");
+        assert_eq!(stored.contains(GOOGLE), !redact, "{stored}");
+        if redact {
+            assert!(stored.contains("ANTHROPIC_API_KEY=[REDACTED]"));
+            assert!(stored.contains("your key is [REDACTED]"));
+            assert!(stored.contains("key=[REDACTED]"));
+            drop(store);
+            // Nothing in the database files holds the key either.
+            for entry in std::fs::read_dir(root.path().join(".blackbox")).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_file() {
+                    let bytes = std::fs::read(&path).unwrap();
+                    assert!(
+                        !bytes.windows(KEY.len()).any(|w| w == KEY.as_bytes()),
+                        "{path:?}"
+                    );
+                }
+            }
+        }
+    }
+}

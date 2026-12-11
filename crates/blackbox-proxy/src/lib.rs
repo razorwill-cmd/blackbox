@@ -5,6 +5,7 @@ mod auth;
 mod budget;
 mod capture;
 mod pricing;
+mod redact;
 mod usage;
 mod ws;
 
@@ -85,6 +86,7 @@ struct Proxy {
     recordings: TaskTracker,
     finalizing: Arc<Semaphore>,
     budget: Budget,
+    redact: bool,
     base: String,
     provider: Provider,
     store: Store,
@@ -111,6 +113,7 @@ pub struct RecordingProxy {
     recordings: TaskTracker,
     finalizing: Arc<Semaphore>,
     budget: Budget,
+    redact: bool,
 }
 
 /// Captured bodies are parsed and persisted at most this many at a time.
@@ -153,6 +156,7 @@ impl RecordingProxy {
             recordings: TaskTracker::new(),
             finalizing: Arc::new(Semaphore::new(FINALIZERS)),
             budget: Budget::new(DEFAULT_MEMORY_BUDGET),
+            redact: true,
         })
     }
 
@@ -160,6 +164,12 @@ impl RecordingProxy {
     /// Values below `MIN_MEMORY_BUDGET` are raised to it.
     pub fn with_memory_budget(mut self, bytes: u64) -> Self {
         self.budget = Budget::new(bytes.max(MIN_MEMORY_BUDGET));
+        self
+    }
+
+    /// Store bodies and URLs exactly as sent instead of masking credentials.
+    pub fn without_redaction(mut self) -> Self {
+        self.redact = false;
         self
     }
 
@@ -177,6 +187,7 @@ impl RecordingProxy {
                 recordings: self.recordings.clone(),
                 finalizing: self.finalizing.clone(),
                 budget: self.budget.clone(),
+                redact: self.redact,
                 base: url.as_str().trim_end_matches('/').into(),
                 provider: *provider,
                 store: store.clone(),
@@ -290,6 +301,23 @@ struct RecordedRequest {
 }
 
 impl Proxy {
+    /// Mask credentials in a body and its URL before they are stored.
+    async fn masked(
+        &self,
+        mut body: Value,
+        mut http: HttpMetadata,
+    ) -> Result<(Value, HttpMetadata), Error> {
+        if !self.redact {
+            return Ok((body, http));
+        }
+        Ok(tokio::task::spawn_blocking(move || {
+            redact::value(&mut body);
+            http.path_and_query = redact::path_and_query(&http.path_and_query);
+            (body, http)
+        })
+        .await?)
+    }
+
     fn record_request(
         &self,
         source: RequestBody,
@@ -309,6 +337,7 @@ impl Proxy {
                     (recorded.body, recorded.http, recorded.reservation)
                 }
             };
+            let (body, http) = proxy.masked(body, http).await?;
             let kind = EventKind::Request {
                 provider: proxy.provider.name().into(),
                 body,
@@ -342,11 +371,12 @@ impl Proxy {
         let recorded = collected
             .record(http, Some(self.provider), &self.budget)
             .await?;
-        let (http, _held) = (recorded.http, recorded.reservation);
+        let _held = recorded.reservation;
+        let (body, http) = self.masked(recorded.body, recorded.http).await?;
         let kind = EventKind::Response {
             request_id: request.id,
             status: status.as_u16(),
-            body: recorded.body,
+            body,
             usage: recorded.usage,
         };
         self.store

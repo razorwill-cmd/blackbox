@@ -47,6 +47,17 @@ For generation requests, Blackbox inspects the submitted body before contacting 
 
 Once the upstream responds, each body chunk goes straight to the HTTP client. A background task records a copy and spills captures over 1 MiB to an anonymous temporary file. Each stream may queue at most 16 MiB for the recorder; if recording falls that far behind, Blackbox stops copying that stream, keeps forwarding it, and records the body as `{"omitted": "recorder fell behind ...", "bytes": n}`. At most two captures are parsed and saved at a time, and a compressed body that decodes to more than 64 MiB is recorded only by its size. Inference requests are read whole before dispatch so their tools can be checked; requests over 64 MiB are refused with `413 Payload Too Large`. Bodies over 32 MiB, the largest request the Anthropic API accepts, are forwarded in full but recorded as `{"omitted": ..., "bytes": n}`. Blackbox only skips the pre-tool checkpoint when it has decoded an inference request and parsed it as JSON without tools. Anything it cannot check, such as an oversized, malformed, empty, unknown-encoding or over-limit compressed request, gets a checkpoint before it is sent. Interrupted streams carry `http.complete: false`. Token counts come from reported usage, so they may be absent. Set `stream_options.include_usage` on compatible OpenAI requests when you need streaming totals.
 
+### Secret masking
+
+Before a request or response is stored, Blackbox replaces credentials it recognizes with `[REDACTED]`. Traffic itself is never changed: the provider and your client see the exact bytes. Masking covers:
+
+- Known key and token formats: `sk-` keys (Anthropic, OpenAI and others), Stripe, GitHub, GitLab, AWS access key IDs, Google API keys, Slack, Hugging Face, JSON Web Tokens and PEM private keys.
+- `Bearer`, `Basic` and `token` credentials in text, and assignments such as `API_KEY=...` or `"password": "..."`.
+- String values of JSON fields named like credentials (`api_key`, `authorization`, `password`, `secret`, `access_token` and similar), and URL query parameters such as `key`, `api_key` and `token`.
+- Blackbox's own sign-in link and cookie.
+
+This is a safety net, not a secret detector. A credential in a format it does not know is stored as is. So is a secret a model streams in pieces across several server-sent events, binary bodies, and anything recorded before this release. Workspace snapshots are not masked; keep secret files out of them with `.blackboxignore`. To record bodies exactly as sent, start with `blackbox start --no-redact`.
+
 ### Memory budget
 
 One budget, 512 MiB by default, covers everything the recorder holds in memory for bodies across all exchanges: buffered inference uploads, queued stream chunks, captures not yet spilled to disk, and the memory to decode and parse a body for storage. Set it with `blackbox start --memory-budget <MiB>`; the minimum is 128 MiB, room for two maximum-size inference requests. When the budget is full:

@@ -918,6 +918,25 @@ async fn restoring_the_safety_snapshot_undoes_a_rewind() {
     assert_eq!(captures[0].label, "pre_rewind_safety");
     assert_eq!(captures[0].snapshot_id, undo["safety_snapshot_id"]);
 
+    // Page back through captures, and filter by label.
+    let all: Vec<SnapshotRecord> = app.get("/api/snapshots").await;
+    assert!(all.len() >= 3, "{all:?}");
+    let first: Vec<SnapshotRecord> = app.get("/api/snapshots?limit=1").await;
+    let older: Vec<SnapshotRecord> = app
+        .get(&format!("/api/snapshots?limit=10&before={}", first[0].id))
+        .await;
+    assert_eq!(older, all[1..]);
+    let safety_only: Vec<SnapshotRecord> = app.get("/api/snapshots?label=pre_rewind_safety").await;
+    assert_eq!(safety_only.len(), 2);
+    assert!(safety_only.iter().all(|r| r.label == "pre_rewind_safety"));
+    let none: Vec<SnapshotRecord> = app
+        .get(&format!(
+            "/api/snapshots?label=pre_rewind_safety&before={}",
+            safety_only[1].id
+        ))
+        .await;
+    assert!(none.is_empty());
+
     let bad = app
         .client
         .get(format!("{}/api/snapshots?limit=0", app.url))
@@ -931,6 +950,99 @@ async fn restoring_the_safety_snapshot_undoes_a_rewind() {
         .await
         .unwrap();
     assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn session_events_are_paged_newest_first() {
+    use blackbox_core::Event;
+    let app = App::new().await;
+    fs::write(app.root.path().join("a.txt"), "x").unwrap();
+    let mut ids = Vec::new();
+    for _ in 0..5 {
+        ids.push(app.checkpoint().await.id);
+    }
+    let all: Vec<Event> = app.get(&app.events_path()).await;
+    assert_eq!(all.iter().map(|e| e.id).collect::<Vec<_>>(), ids);
+    // The newest page, oldest first, then the pages before it.
+    let app = &app;
+    let page = |query: String| {
+        let path = format!("{}?{query}", app.events_path());
+        async move {
+            app.get::<Vec<Event>>(&path)
+                .await
+                .iter()
+                .map(|e| e.id)
+                .collect::<Vec<_>>()
+        }
+    };
+    assert_eq!(page("limit=2".into()).await, ids[3..]);
+    assert_eq!(page(format!("limit=2&before={}", ids[3])).await, ids[1..3]);
+    assert_eq!(page(format!("limit=2&before={}", ids[1])).await, ids[..1]);
+    assert!(page(format!("limit=2&before={}", ids[0])).await.is_empty());
+    for bad in ["limit=0", "limit=5001"] {
+        let response = app
+            .client
+            .get(format!("{}{}?{bad}", app.url, app.events_path()))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{bad}");
+    }
+}
+
+#[tokio::test]
+async fn a_restore_is_refused_when_the_project_changed_after_its_preview() {
+    use blackbox_core::RestorePreview;
+    let app = App::new().await;
+    let root = app.root.path();
+    fs::write(root.join("a.txt"), "checkpointed").unwrap();
+    let id = app.checkpoint().await.snapshot_id.unwrap();
+    fs::write(root.join("a.txt"), "edited").unwrap();
+    let preview: RestorePreview = app
+        .get(&format!("/api/snapshots/{id}/restore-preview"))
+        .await;
+    assert_eq!(preview.workspace.len(), 64);
+    // Another editor writes a file the preview did not show.
+    fs::write(root.join("new.txt"), "written after the preview").unwrap();
+    let restore = |workspace: &str| {
+        app.client
+            .post(format!(
+                "{}/api/snapshots/{id}/restore?workspace={workspace}",
+                app.url
+            ))
+            .send()
+    };
+    let refused = restore(&preview.workspace).await.unwrap();
+    assert_eq!(refused.status(), StatusCode::CONFLICT);
+    let body: Value = refused.json().await.unwrap();
+    assert!(
+        body["error"].as_str().unwrap().contains("preview"),
+        "{body}"
+    );
+    assert_eq!(fs::read_to_string(root.join("a.txt")).unwrap(), "edited");
+    assert!(root.join("new.txt").exists());
+    // A malformed fingerprint is a client error, not a restore.
+    assert_eq!(
+        restore("abc").await.unwrap().status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    // Previewing again shows the new file, and that preview's restore runs.
+    let again: RestorePreview = app
+        .get(&format!("/api/snapshots/{id}/restore-preview"))
+        .await;
+    assert_ne!(again.workspace, preview.workspace);
+    assert!(again.changes.iter().any(|c| c.path == "new.txt"));
+    restore(&again.workspace)
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    assert_eq!(
+        fs::read_to_string(root.join("a.txt")).unwrap(),
+        "checkpointed"
+    );
+    assert!(!root.join("new.txt").exists());
 }
 
 #[tokio::test]

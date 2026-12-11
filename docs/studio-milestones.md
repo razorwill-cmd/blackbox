@@ -109,15 +109,18 @@ Done when every existing feature works inside the shell at 1920, 1440, 1280,
   performance checks, README and screenshots, and Windows and macOS checks.
 
 Not yet done in milestone 5: a full WCAG 2.2 AA audit with assistive
-technology (only automated label, id and contrast checks so far), automated
-browser tests in CI, measured performance with a large history (the palette
-caps events at the newest 200 and results at 50), README screenshots, and
-checks on Windows and macOS. Integrations commands are POSIX shell only, and
-Claude Code's proxy setup has not been run end to end against a live model.
+technology (only automated label, id and contrast checks so far), measured
+performance with a very large history (sessions load 2,000 events at a time,
+with older ones on request and Overview totals from the server; the palette
+searches the newest 200), README screenshots, and checks on Windows and
+macOS. A headless-Chrome test of Studio runs in CI; it could not be run on
+the development machine, which has no working headless Chromium.
+Integrations commands are POSIX shell only, and Claude Code's proxy setup
+has not been run end to end against a live model.
 
 ## Needs backend work
 
 Shown only once built: actual process memory, CPU, active streams,
-temporary-disk and database sizes, storage quotas, historical sanitization,
+temporary-disk and database sizes, historical sanitization,
 session rename, notes, archive and deletion, and checkpoint labels and tags.
 The project path in the toolbar also needs the server to report it.

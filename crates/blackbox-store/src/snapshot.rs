@@ -193,6 +193,7 @@ impl Store {
         let current = tokio::task::spawn_blocking(move || walk_manifest(&ws, None)).await??;
         let mut preview = RestorePreview {
             snapshot_id: id.to_owned(),
+            workspace: fingerprint(&current)?,
             protected,
             ..RestorePreview::default()
         };
@@ -235,6 +236,18 @@ impl Store {
     pub async fn restore_snapshot(&self, id: &str) -> Result<SnapshotRecord> {
         let manifest = self.load_snapshot(id).await?;
         self.restore_workspace(&manifest, None).await
+    }
+
+    /// Restore a snapshot only if the workspace still matches `workspace`,
+    /// the fingerprint a [`RestorePreview`] reported. The check runs under the
+    /// workspace lock, so nothing can change between it and the restore.
+    pub async fn restore_snapshot_previewed(
+        &self,
+        id: &str,
+        workspace: &str,
+    ) -> Result<SnapshotRecord> {
+        let manifest = self.load_snapshot(id).await?;
+        self.restore_checked(&manifest, None, Some(workspace)).await
     }
 
     /// Sizes and counts of the project's stored history.
@@ -305,12 +318,26 @@ impl Store {
         target: &SnapshotManifest,
         only_files: Option<&[PathBuf]>,
     ) -> Result<SnapshotRecord> {
+        self.restore_checked(target, only_files, None).await
+    }
+
+    async fn restore_checked(
+        &self,
+        target: &SnapshotManifest,
+        only_files: Option<&[PathBuf]>,
+        expected: Option<&str>,
+    ) -> Result<SnapshotRecord> {
         validate(target)?;
         for path in only_files.into_iter().flatten() {
             let key = utf8(path)?.replace(std::path::MAIN_SEPARATOR, "/");
             validate_path(&key)?;
         }
         let (ws, safety) = capture_locked(self.project_root()).await?;
+        if let Some(expected) = expected
+            && fingerprint(&safety)? != expected
+        {
+            return Err(Error::WorkspaceChanged);
+        }
         // This transaction must commit before any workspace edit. Keep the same
         // filesystem lock alive across the commit, staging, apply, and rollback.
         let receipt = self.record_capture(&safety, PRE_REWIND_SAFETY).await?;
@@ -329,6 +356,12 @@ impl Store {
         let (root, from, to) = (self.project_root().to_owned(), from.clone(), to.clone());
         tokio::task::spawn_blocking(move || diff_manifests(&root, &from, &to)).await?
     }
+}
+
+/// A hash of what a restore compares against: every entry and the rules.
+fn fingerprint(manifest: &SnapshotManifest) -> Result<String> {
+    let bytes = serde_json::to_vec(&(&manifest.entries, &manifest.exclusions))?;
+    Ok(blake3::hash(&bytes).to_hex().to_string())
 }
 
 async fn capture_locked(root: &Path) -> Result<(Workspace, SnapshotManifest)> {

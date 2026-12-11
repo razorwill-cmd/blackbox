@@ -227,7 +227,8 @@ fn StatusBar(recorder: Recorder) -> impl IntoView {
             <span class="status-item">{move || recorder.session.get().map(|id| format!("Session #{id}")).unwrap_or_else(|| "No session".into())}</span>
             <span class="status-item">{move || {
                 let n = recorder.events.with(|e| e.len());
-                format!("{n} {}", if n == 1 { "event" } else { "events" })
+                let unit = if n == 1 { "event" } else { "events" };
+                if recorder.older.get() { format!("Newest {n} {unit} loaded") } else { format!("{n} {unit}") }
             }}</span>
             <span class="status-item wide">{move || {
                 let n = recorder.branches.with(|b| b.len());

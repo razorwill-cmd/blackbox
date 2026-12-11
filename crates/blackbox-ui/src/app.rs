@@ -157,6 +157,26 @@ pub fn Capture(recorder: Recorder) -> impl IntoView {
     on:click=capture title="Take a checkpoint of the project now"><Icon name="plus"/>{move || if busy.get() {"Capturing…"}else{"Checkpoint"}}</button></div>}
 }
 
+/// Says when only the newest part of a session is loaded, what that limits
+/// on this page, and loads the next older page on request.
+#[component]
+pub fn OlderHistory(recorder: Recorder, what: &'static str) -> impl IntoView {
+    view! {
+        <Show when=move || recorder.older.get()>
+            <div class="banner" role="status">
+                <span>{move || format!(
+                    "Showing the newest {} events of this session. {what}",
+                    crate::format::count(recorder.events.with(|e| e.len()) as u64)
+                )}</span>
+                <button class="button" disabled=move || recorder.older_busy.get() on:click=move |_| recorder.load_older()>
+                    {move || if recorder.older_busy.get() { "Loading…".to_owned() } else {
+                        format!("Load {} older", crate::format::count(crate::recorder::HISTORY_PAGE as u64))
+                    }}</button>
+            </div>
+        </Show>
+    }
+}
+
 /// Short confirmations and errors, announced to screen readers.
 #[derive(Clone, Copy)]
 pub struct Toasts {

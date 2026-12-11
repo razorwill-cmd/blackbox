@@ -55,12 +55,19 @@ pub struct Recorder {
     pub sessions_error: RwSignal<Option<String>>,
     pub history_error: RwSignal<Option<String>>,
     pub loading: RwSignal<bool>,
+    /// The session has events older than the oldest one loaded. Totals built
+    /// from `events` then cover only part of it.
+    pub older: RwSignal<bool>,
+    pub older_busy: RwSignal<bool>,
     /// The session the proxy is recording into, once `/api/recorder` answers.
     pub recording: RwSignal<Option<i64>>,
     revision: RwSignal<u64>,
     pub visible: Memo<Vec<Arc<Event>>>,
     pub active: Memo<Option<Arc<Event>>>,
 }
+
+/// Events loaded at a time. Older ones load on request.
+pub const HISTORY_PAGE: usize = 2000;
 
 impl Recorder {
     pub fn new() -> Self {
@@ -110,6 +117,8 @@ impl Recorder {
             sessions_error: RwSignal::new(None),
             history_error: RwSignal::new(None),
             loading: RwSignal::new(true),
+            older: RwSignal::new(false),
+            older_busy: RwSignal::new(false),
             recording: RwSignal::new(None),
             revision: RwSignal::new(0),
         }
@@ -170,7 +179,44 @@ impl Recorder {
         self.cursor.set(None);
         self.events.update(BTreeMap::clear);
         self.branches.update(BTreeMap::clear);
+        self.older.set(false);
         self.load_history(id);
+    }
+
+    /// Load the page of events before the oldest one loaded.
+    pub fn load_older(self) {
+        let (Some(session), Some(before)) = (
+            self.session.get_untracked(),
+            self.events.with_untracked(|e| e.keys().next().copied()),
+        ) else {
+            return;
+        };
+        if self.older_busy.get_untracked() {
+            return;
+        }
+        self.older_busy.set(true);
+        let revision = self.revision.get_untracked();
+        spawn_local(async move {
+            let page = get::<Vec<Event>>(&format!(
+                "/api/sessions/{session}/events?limit={HISTORY_PAGE}&before={before}"
+            ))
+            .await;
+            // A session switch or reload since makes this page irrelevant.
+            if revision == self.revision.get_untracked() {
+                match page {
+                    Ok(page) => {
+                        self.older.set(page.len() == HISTORY_PAGE);
+                        self.events.update(|map| {
+                            map.extend(page.into_iter().map(|e| (e.id, Arc::new(e))))
+                        });
+                    }
+                    Err(e) => self
+                        .history_error
+                        .set(Some(format!("Could not load older events. {e}"))),
+                }
+            }
+            self.older_busy.set(false);
+        });
     }
 
     fn load_history(self, session: i64) {
@@ -181,7 +227,7 @@ impl Recorder {
         spawn_local(async move {
             let base = format!("/api/sessions/{session}");
             let branches_url = format!("{base}/branches");
-            let events_url = format!("{base}/events");
+            let events_url = format!("{base}/events?limit={HISTORY_PAGE}");
             let result = futures_util::try_join!(
                 get::<Vec<Branch>>(&branches_url),
                 get::<Vec<Event>>(&events_url)
@@ -191,6 +237,15 @@ impl Recorder {
             }
             match result {
                 Ok((branches, events)) => {
+                    // A full page may have older events before it. Ones loaded
+                    // earlier with "load older" keep their own answer.
+                    let first = events.first().map(|e| e.id);
+                    let kept_older = self.events.with_untracked(|map| {
+                        first.is_some_and(|f| map.keys().next().is_some_and(|&k| k < f))
+                    });
+                    if !kept_older {
+                        self.older.set(events.len() == HISTORY_PAGE);
+                    }
                     self.branches
                         .update(|map| map.extend(branches.into_iter().map(|b| (b.id, b))));
                     self.events

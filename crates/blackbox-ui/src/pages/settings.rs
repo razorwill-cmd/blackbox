@@ -99,6 +99,7 @@ fn Workspace() -> impl IntoView {
 struct Form {
     port: RwSignal<String>,
     budget: RwSignal<String>,
+    quota: RwSignal<String>,
     /// "", "on" or "off".
     redact: RwSignal<String>,
     openai: RwSignal<String>,
@@ -111,6 +112,7 @@ impl Form {
         Self {
             port: RwSignal::new(String::new()),
             budget: RwSignal::new(String::new()),
+            quota: RwSignal::new(String::new()),
             redact: RwSignal::new(String::new()),
             openai: RwSignal::new(String::new()),
             anthropic: RwSignal::new(String::new()),
@@ -123,6 +125,8 @@ impl Form {
         self.port.set(text(file.port.map(|p| p.to_string())));
         self.budget
             .set(text(file.memory_budget_mib.map(|b| b.to_string())));
+        self.quota
+            .set(text(file.storage_quota_mib.map(|q| q.to_string())));
         self.redact.set(match file.redact {
             None => String::new(),
             Some(true) => "on".into(),
@@ -150,6 +154,12 @@ impl Form {
                     .map_err(|_| "Memory budget must be a whole number of MiB.".to_owned())
             })
             .transpose()?;
+        let storage_quota_mib = text(self.quota)
+            .map(|q| {
+                q.parse::<u64>()
+                    .map_err(|_| "Storage quota must be a whole number of MiB.".to_owned())
+            })
+            .transpose()?;
         let redact = match self.redact.get_untracked().as_str() {
             "on" => Some(true),
             "off" => Some(false),
@@ -159,6 +169,7 @@ impl Form {
             port,
             memory_budget_mib,
             redact,
+            storage_quota_mib,
             upstreams: ConfigUpstreams {
                 openai: text(self.openai),
                 anthropic: text(self.anthropic),
@@ -176,15 +187,22 @@ fn Recorder() -> impl IntoView {
     let saved = RwSignal::new(false);
     let error = RwSignal::new(None::<String>);
     let unmasked_ok = RwSignal::new(false);
-    spawn_local(async move {
-        let result = get::<RecorderConfig>("/api/config")
-            .await
-            .map_err(|e| e.to_string());
-        if let Ok(c) = &result {
-            form.fill(&c.file);
-        }
-        config.set(Some(result));
-    });
+    // Set when a save was refused because the file changed since it was read.
+    let stale = RwSignal::new(false);
+    let load = move || {
+        spawn_local(async move {
+            let result = get::<RecorderConfig>("/api/config")
+                .await
+                .map_err(|e| e.to_string());
+            if let Ok(c) = &result {
+                form.fill(&c.file);
+            }
+            stale.set(false);
+            error.set(None);
+            config.set(Some(result));
+        })
+    };
+    load();
     let save = move |ev: leptos::ev::SubmitEvent| {
         ev.prevent_default();
         if busy.get_untracked() {
@@ -200,20 +218,36 @@ fn Recorder() -> impl IntoView {
                     .into(),
             ));
         }
+        // The revision this form was filled from; the server refuses the save
+        // if the file has changed since.
+        let Some(revision) = config.with_untracked(|c| {
+            c.as_ref()
+                .and_then(|c| c.as_ref().ok())
+                .map(|c| c.revision.clone())
+        }) else {
+            return;
+        };
         busy.set(true);
         error.set(None);
         saved.set(false);
         spawn_local(async move {
-            let result: Result<RecorderConfig, ApiError> =
-                async { decode(Request::put("/api/config").json(&file)?.send().await?).await }
-                    .await;
+            let result: Result<RecorderConfig, ApiError> = async {
+                let request = Request::put("/api/config")
+                    .header("If-Match", &format!("\"{revision}\""))
+                    .json(&file)?;
+                decode(request.send().await?).await
+            }
+            .await;
             match result {
                 Ok(c) => {
                     form.fill(&c.file);
                     config.set(Some(Ok(c)));
                     saved.set(true);
                 }
-                Err(e) => error.set(Some(format!("Not saved. {e}"))),
+                Err(e) => {
+                    stale.set(e.to_string().starts_with("HTTP 412"));
+                    error.set(Some(format!("Not saved. {e}")));
+                }
             }
             busy.set(false);
         });
@@ -226,7 +260,7 @@ fn Recorder() -> impl IntoView {
                 None => view!{<p class="quiet" role="status">"Loading…"</p>}.into_any(),
                 Some(Err(e)) if e.starts_with("HTTP 404") => view!{<p class="quiet">"Recorder settings are available while "<code>"blackbox start"</code>" is running."</p>}.into_any(),
                 Some(Err(e)) => view!{<div class="banner danger" role="alert">{format!("Could not read the settings file. {e}")}</div>}.into_any(),
-                Some(Ok(c)) => view!{<RecorderForm config=c form save busy saved error unmasked_ok/>}.into_any(),
+                Some(Ok(c)) => view!{<RecorderForm config=c form save busy saved error unmasked_ok stale reload=Callback::new(move |_| load())/>}.into_any(),
             }}
         </section>
     }
@@ -241,6 +275,8 @@ fn RecorderForm(
     saved: RwSignal<bool>,
     error: RwSignal<Option<String>>,
     unmasked_ok: RwSignal<bool>,
+    stale: RwSignal<bool>,
+    reload: Callback<()>,
 ) -> impl IntoView {
     let c = config;
     let restart = c.next != c.running;
@@ -284,6 +320,12 @@ fn RecorderForm(
                 r.port.to_string(), d.port.to_string(), n.port.to_string())}
             {row("memory_budget_mib", "Memory budget (MiB)", "How much body data recording may hold in memory, from 128.", form.budget, "number",
                 r.memory_budget_mib.to_string(), d.memory_budget_mib.to_string(), n.memory_budget_mib.to_string())}
+            {
+                let quota = |s: &RecorderSettings| s.storage_quota_mib.map_or_else(|| "no quota".to_owned(), |q| format!("{q} MiB"));
+                row("storage_quota_mib", "Storage quota (MiB)",
+                    "Past this much stored history, request and response bodies are stored as placeholders. Checkpoints and token usage are still recorded. From 64; empty for no quota.",
+                    form.quota, "number", quota(r), "none".to_owned(), quota(n))
+            }
             <div class="setting">
                 <label for="config-redact"><b>"Secret masking"</b><small>"Store known credentials as [REDACTED]."</small>
                     <small class="running">{format!("Running with {}", masking(r))}
@@ -309,7 +351,9 @@ fn RecorderForm(
                 <button class="action" type="submit" disabled=move || busy.get()><Icon name="check"/>{move || if busy.get() { "Saving…" } else { "Save to config.toml" }}</button>
                 {move || saved.get().then(|| view!{<span role="status" class="quiet-text">"Saved. Restart blackbox start to apply."</span>})}
             </div>
-            {move || error.get().map(|e| view!{<div class="banner danger" role="alert">{e}</div>})}
+            {move || error.get().map(|e| view!{<div class="banner danger" role="alert">{e}
+                {stale.get().then(|| view!{<span>" Your edits here are not saved. Reloading replaces them with the file's current settings."</span>
+                    <button class="button" type="button" on:click=move |_| reload.run(())>"Reload settings"</button>})}</div>})}
         </form>
     }
 }

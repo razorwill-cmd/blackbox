@@ -1021,3 +1021,89 @@ async fn credentials_reach_the_provider_but_are_masked_in_history() {
         }
     }
 }
+
+#[tokio::test]
+async fn over_the_storage_quota_bodies_become_placeholders_but_usage_and_checkpoints_stay() {
+    use blackbox_core::RecorderStatus;
+    use blackbox_proxy::RecordingProxy;
+    let project = tempdir().unwrap();
+    std::fs::write(project.path().join("a.txt"), "kept").unwrap();
+    let store = Store::open(project.path()).await.unwrap();
+    let (session, branch) = store.create_session("quota").await.unwrap();
+    let mut servers = JoinSet::new();
+    let reply = json!({"id":"r1","usage":{"prompt_tokens":7,"completion_tokens":3}});
+    let upstream = Router::new().fallback(move || {
+        let reply = reply.clone();
+        async move { axum::Json(reply) }
+    });
+    let upstream = listen(upstream, &mut servers).await;
+    // Any stored history at all is over a one-byte quota.
+    let app = RecordingProxy::new(Upstreams {
+        openai: &upstream,
+        anthropic: &upstream,
+        llama: &upstream,
+    })
+    .unwrap()
+    .with_storage_quota(1)
+    .router(store.clone(), &branch, ApiToken::new(TOKEN));
+    let proxy = listen(app, &mut servers).await;
+    let client = Client::new();
+    let status = || async {
+        client
+            .get(format!("{proxy}/api/recorder"))
+            .bearer_auth(TOKEN)
+            .send()
+            .await
+            .unwrap()
+            .json::<RecorderStatus>()
+            .await
+            .unwrap()
+    };
+    timeout(LIMIT, async {
+        while status().await.stored_bytes.is_none() {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the stored history was never measured");
+
+    let request = json!({"model":"m","messages":[{"role":"user","content":"hi"}]});
+    let sent = serde_json::to_vec(&request).unwrap();
+    let response = client
+        .post(format!("{proxy}/openai/v1/chat/completions"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(sent.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "traffic is never blocked"
+    );
+    let history = events(&store, session.id).await;
+    let EventKind::Request { body, .. } = &history[0].kind else {
+        panic!("{:?}", history[0].kind)
+    };
+    assert_eq!(body["omitted"], "storage quota reached; body not recorded");
+    assert_eq!(body["bytes"], sent.len());
+    let EventKind::Response { body, usage, .. } = &history[1].kind else {
+        panic!("{:?}", history[1].kind)
+    };
+    assert_eq!(body["omitted"], "storage quota reached; body not recorded");
+    let usage = usage.as_ref().expect("usage is still recorded");
+    assert_eq!((usage.input_tokens, usage.output_tokens), (7, 3));
+
+    // Checkpoints still work, so restores stay possible.
+    let checkpoint = client
+        .post(format!("{proxy}/api/sessions/{}/events", session.id))
+        .bearer_auth(TOKEN)
+        .json(&json!({"branch_id": branch.id}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(checkpoint.status(), StatusCode::CREATED);
+    let status = status().await;
+    assert_eq!(status.storage_quota_bytes, Some(1));
+    assert_eq!(status.omitted_for_quota, 2);
+}

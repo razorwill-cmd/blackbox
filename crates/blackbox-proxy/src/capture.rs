@@ -140,6 +140,13 @@ pub(crate) fn omitted(bytes: u64) -> Value {
     json!({"omitted": "body exceeds the 32 MiB recording limit", "bytes": bytes})
 }
 
+/// Whether `body` is a size placeholder for a body that was not recorded.
+pub(crate) fn is_placeholder(body: &Value) -> bool {
+    body.as_object().is_some_and(|o| {
+        o.len() == 2 && o.get("omitted").is_some_and(Value::is_string) && o.contains_key("bytes")
+    })
+}
+
 /// Spill the in-memory part of a capture to disk once it reaches this size.
 const SPILL_AT: usize = 1024 * 1024;
 
@@ -250,11 +257,16 @@ impl Collected {
         // Hyper may stop polling after Content-Length bytes, without an EOF poll.
         http.complete = !self.failed && self.expected.map_or(self.end, |len| len == self.total);
         if let Some(reason) = self.omission {
-            return Ok(Recorded::bare(reason.placeholder(self.total), http));
+            return Ok(Recorded::bare(
+                reason.placeholder(self.total),
+                http,
+                self.total,
+            ));
         }
         if self.total > RECORD_LIMIT {
-            return Ok(Recorded::bare(omitted(self.total), http));
+            return Ok(Recorded::bare(omitted(self.total), http, self.total));
         }
+        let total = self.total;
         let deadline = Instant::now() + budget::FINALIZE_WAIT;
         let mut held = std::mem::take(&mut self.pending_reservation);
         // Room to load the spooled part back into memory.
@@ -266,6 +278,7 @@ impl Collected {
                 return Ok(Recorded::bare(
                     Omission::Budget.placeholder(self.total),
                     http,
+                    self.total,
                 ));
             }
         }
@@ -288,6 +301,7 @@ impl Collected {
         // The loaded wire bytes are freed now; the parsed value lives on.
         drop(held);
         Ok(Recorded {
+            bytes: total,
             body: inspection.body,
             usage: inspection.usage,
             http,
@@ -299,15 +313,18 @@ impl Collected {
 /// A body ready to store. Keep `reservation` until the event is written.
 pub(crate) struct Recorded {
     pub body: Value,
+    /// The body's size on the wire.
+    pub bytes: u64,
     pub usage: Option<TokenUsage>,
     pub http: HttpMetadata,
     pub reservation: Reservation,
 }
 
 impl Recorded {
-    fn bare(body: Value, http: HttpMetadata) -> Self {
+    fn bare(body: Value, http: HttpMetadata, bytes: u64) -> Self {
         Self {
             body,
+            bytes,
             usage: None,
             http,
             reservation: Reservation::default(),

@@ -1,4 +1,4 @@
-use blackbox_core::EventKind;
+use blackbox_core::{EventKind, SessionStats};
 use leptos::prelude::*;
 
 use super::PageHeader;
@@ -7,7 +7,7 @@ use crate::{
     app::{Icon, bounded, count, dollars, event_type, summary, time},
     charts::{CostLine, Ranking, Series, StackedBars},
     prefs::Preferences,
-    recorder::Recorder,
+    recorder::{Recorder, get},
     route::Page,
     shell::Router,
 };
@@ -120,7 +120,48 @@ pub fn Overview(recorder: Recorder) -> impl IntoView {
                 None => "No recording session yet".into(),
             })
     });
+    // With older history not loaded, the session's totals come from the
+    // server, which counts every event. Refetched as new events arrive.
+    let server = LocalResource::new(move || {
+        let session = recorder.session.get();
+        let older = recorder.older.get();
+        recorder.events.with(|e| e.len());
+        async move {
+            let id = session.filter(|_| older)?;
+            let all = get::<Vec<SessionStats>>("/api/stats/sessions").await.ok()?;
+            all.into_iter().find(|s| s.session_id == id)
+        }
+    });
+    let complete = Memo::new(move |_| {
+        if !recorder.older.get() {
+            return None;
+        }
+        let id = recorder.session.get()?;
+        server
+            .get()
+            .flatten()
+            .filter(|s| s.session_id == id)
+            .map(|s| Totals {
+                events: s.events,
+                requests: s.requests,
+                responses: s.responses,
+                checkpoints: s.checkpoints,
+                failed: s.failed_responses,
+                incomplete: s.incomplete,
+                expected: s.usage_expected,
+                reported: s.usage_reported,
+                priced: s.priced,
+                input: s.input_tokens,
+                output: s.output_tokens,
+                micros: s.cost_usd_micros,
+            })
+    });
+    // Counted from loaded events while the server's totals are not in yet.
+    let partial = Signal::derive(move || recorder.older.get() && complete.with(Option::is_none));
     let totals = Memo::new(move |_| {
+        if let Some(t) = complete.get() {
+            return t;
+        }
         recorder.events.with(|rows| {
             let mut t = Totals::default();
             for e in rows.values() {
@@ -181,7 +222,10 @@ pub fn Overview(recorder: Recorder) -> impl IntoView {
             <Show when=move || shown(id)>
                 <article class="metric" title=help>
                     <div class="metric-label">{label}<Icon name=icon/></div>
-                    <strong class="metric-value">{move || value.get()}</strong>
+                    <strong class="metric-value">{move || {
+                        let v = value.get();
+                        if partial.get() && v != "—" && !v.starts_with('≥') { format!("≥ {v}") } else { v }
+                    }}</strong>
                     <small class="metric-detail">{move || detail.get()}</small>
                 </article>
             </Show>
@@ -223,6 +267,7 @@ pub fn Overview(recorder: Recorder) -> impl IntoView {
                 on:click=move |_| customizing.update(|c| *c = !*c)>"Customize"</button>
         </PageHeader>
         <Show when=move || !prefs.welcomed.get()><Welcome/></Show>
+        <crate::app::OlderHistory recorder what="Charts, providers, models and recent activity cover the loaded events; the totals cover the whole session."/>
         {move || recorder.sessions_error.get().or_else(|| recorder.history_error.get())
             .filter(|_| !recorder.signed_out.get())
             .map(|msg| view!{

@@ -326,6 +326,7 @@ dependencies = [
  "blackbox-mcp",
  "blackbox-proxy",
  "blackbox-store",
+ "blake3",
  "clap",
  "rust-embed",
  "serde",

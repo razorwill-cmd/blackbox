@@ -5,6 +5,7 @@ mod auth;
 mod budget;
 mod capture;
 mod pricing;
+mod quota;
 mod redact;
 mod usage;
 mod ws;
@@ -12,6 +13,7 @@ mod ws;
 pub use api::routes as history_router;
 pub use auth::{ApiToken, TOKEN_FILE};
 pub use budget::{BudgetStats, DEFAULT_MEMORY_BUDGET, MIN_MEMORY_BUDGET};
+pub use quota::MIN_STORAGE_QUOTA;
 use tokio_util::task::TaskTracker;
 
 use axum::{
@@ -87,6 +89,7 @@ struct Proxy {
     finalizing: Arc<Semaphore>,
     budget: Budget,
     redact: bool,
+    quota: Option<Arc<quota::Quota>>,
     base: String,
     provider: Provider,
     store: Store,
@@ -116,6 +119,7 @@ pub struct RecordingProxy {
     redact: bool,
     listen: Option<std::net::SocketAddr>,
     executable: Option<String>,
+    quota: Option<Arc<quota::Quota>>,
 }
 
 /// Captured bodies are parsed and persisted at most this many at a time.
@@ -175,6 +179,7 @@ impl RecordingProxy {
             redact: true,
             listen: None,
             executable: None,
+            quota: None,
         })
     }
 
@@ -197,6 +202,13 @@ impl RecordingProxy {
         self
     }
 
+    /// Store bodies as size placeholders once the project's stored history
+    /// reaches `bytes`. Checkpoints and usage are still recorded.
+    pub fn with_storage_quota(mut self, bytes: u64) -> Self {
+        self.quota = Some(quota::Quota::new(bytes));
+        self
+    }
+
     /// Report the running executable at `/api/recorder`, for setup commands.
     pub fn with_executable(mut self, path: impl Into<String>) -> Self {
         self.executable = Some(path.into());
@@ -209,6 +221,9 @@ impl RecordingProxy {
     }
 
     pub fn router(&self, store: Store, branch: &Branch, token: ApiToken) -> Router {
+        if let Some(quota) = &self.quota {
+            quota.watch(store.clone());
+        }
         let mut app = history_router(store.clone(), token.clone()).merge(api::recorder_routes(
             api::RecorderInfo {
                 budget: self.budget.clone(),
@@ -220,6 +235,7 @@ impl RecordingProxy {
                 redact: self.redact,
                 listen: self.listen,
                 executable: self.executable.clone(),
+                quota: self.quota.clone(),
                 store: store.clone(),
             },
             token.clone(),
@@ -231,6 +247,7 @@ impl RecordingProxy {
                 finalizing: self.finalizing.clone(),
                 budget: self.budget.clone(),
                 redact: self.redact,
+                quota: self.quota.clone(),
                 base: url.as_str().trim_end_matches('/').into(),
                 provider: *provider,
                 store: store.clone(),
@@ -298,6 +315,62 @@ fn metadata(method: &Method, path: &str, headers: &HeaderMap) -> HttpMetadata {
     }
 }
 
+/// Why an inference upload could not be read.
+#[derive(Debug, PartialEq)]
+enum Upload {
+    TooLarge,
+    Busy,
+    Incomplete,
+}
+
+/// Read a whole inference upload. The reservation always covers the buffer's
+/// allocation, not just its length: a declared size is allocated exactly, and
+/// a chunked upload grows by doubling with the budget reserved first.
+async fn read_upload<S, E>(
+    upload: S,
+    declared: Option<u64>,
+    budget: &Budget,
+    deadline: tokio::time::Instant,
+) -> Result<(Vec<u8>, Reservation), Upload>
+where
+    S: futures_util::Stream<Item = Result<Bytes, E>>,
+{
+    let mut held = match declared {
+        Some(len) => budget
+            .reserve_until(len, 0, deadline)
+            .await
+            .ok_or(Upload::Busy)?,
+        None => Reservation::default(),
+    };
+    let mut buffer: Vec<u8> = Vec::with_capacity(held.bytes() as usize);
+    futures_util::pin_mut!(upload);
+    while let Some(chunk) = upload.next().await {
+        let chunk = chunk.map_err(|_| Upload::Incomplete)?;
+        let needed = buffer.len() + chunk.len();
+        if needed > MAX_INFERENCE_REQUEST {
+            return Err(Upload::TooLarge);
+        }
+        if needed > buffer.capacity() {
+            let target = needed
+                .max(buffer.capacity().saturating_mul(2))
+                .min(MAX_INFERENCE_REQUEST);
+            let more = (target as u64).saturating_sub(held.bytes());
+            if more > 0 {
+                let reservation = budget
+                    .reserve_until(more, held.bytes(), deadline)
+                    .await
+                    .ok_or(Upload::Busy)?;
+                held.merge(reservation);
+            }
+            // Only as much as is reserved, but always enough for this chunk.
+            let allowed = (held.bytes() as usize).max(needed);
+            buffer.reserve_exact(target.min(allowed) - buffer.len());
+        }
+        buffer.extend_from_slice(&chunk);
+    }
+    Ok((buffer, held))
+}
+
 fn too_large() -> Response {
     (
         StatusCode::PAYLOAD_TOO_LARGE,
@@ -334,7 +407,7 @@ fn content_length(headers: &HeaderMap) -> Option<u64> {
 enum RequestBody {
     /// Already buffered and inspected before dispatch. The reservation covers
     /// the parsed value until it is stored.
-    Ready(Value, HttpMetadata, Reservation),
+    Ready(Value, HttpMetadata, Reservation, u64),
     Streamed(Capture, HttpMetadata),
 }
 
@@ -344,6 +417,17 @@ struct RecordedRequest {
 }
 
 impl Proxy {
+    /// The body to store: itself, or a size placeholder over the storage quota.
+    /// Bodies already left out keep their own reason.
+    fn within_quota(&self, body: Value, bytes: u64) -> Value {
+        match &self.quota {
+            Some(quota) if quota.over() && !capture::is_placeholder(&body) => {
+                quota.placeholder(bytes)
+            }
+            _ => body,
+        }
+    }
+
     /// Mask credentials in a body and its URL before they are stored.
     async fn masked(
         &self,
@@ -369,17 +453,23 @@ impl Proxy {
         let proxy = self.clone();
         self.recordings.spawn(async move {
             let source = match source {
-                RequestBody::Ready(body, http, held) => Ok((body, http, held)),
+                RequestBody::Ready(body, http, held, bytes) => Ok((body, http, held, bytes)),
                 RequestBody::Streamed(capture, http) => Err((capture.collect().await?, http)),
             };
             let _permit = proxy.finalizing.acquire().await.expect("never closed");
-            let (body, http, _held) = match source {
+            let (body, http, _held, bytes) = match source {
                 Ok(ready) => ready,
                 Err((collected, http)) => {
                     let recorded = collected.record(http, None, &proxy.budget).await?;
-                    (recorded.body, recorded.http, recorded.reservation)
+                    (
+                        recorded.body,
+                        recorded.http,
+                        recorded.reservation,
+                        recorded.bytes,
+                    )
                 }
             };
+            let body = proxy.within_quota(body, bytes);
             let (body, http) = proxy.masked(body, http).await?;
             let kind = EventKind::Request {
                 provider: proxy.provider.name().into(),
@@ -415,7 +505,9 @@ impl Proxy {
             .record(http, Some(self.provider), &self.budget)
             .await?;
         let _held = recorded.reservation;
-        let (body, http) = self.masked(recorded.body, recorded.http).await?;
+        // Usage was read from the body already, so totals stay complete.
+        let body = self.within_quota(recorded.body, recorded.bytes);
+        let (body, http) = self.masked(body, recorded.http).await?;
         let kind = EventKind::Response {
             request_id: request.id,
             status: status.as_u16(),
@@ -498,38 +590,23 @@ async fn forward(State(proxy): State<Proxy>, request: Request) -> Response {
             return too_large();
         }
         let deadline = tokio::time::Instant::now() + budget::ADMISSION_WAIT;
-        // Reserve the declared size up front; chunked uploads reserve as they grow.
-        let mut held = match content_length(&headers) {
-            Some(len) => match proxy.budget.reserve_until(len, 0, deadline).await {
-                Some(reservation) => reservation,
-                None => return busy(&proxy.budget),
-            },
-            None => Reservation::default(),
-        };
-        let mut upload = body.into_data_stream();
-        let mut buffer = Vec::new();
-        while let Some(chunk) = upload.next().await {
-            let Ok(chunk) = chunk else {
+        let (buffer, held) = match read_upload(
+            body.into_data_stream(),
+            content_length(&headers),
+            &proxy.budget,
+            deadline,
+        )
+        .await
+        {
+            Ok(read) => read,
+            Err(Upload::TooLarge) => return too_large(),
+            Err(Upload::Busy) => return busy(&proxy.budget),
+            Err(Upload::Incomplete) => {
                 return (StatusCode::BAD_REQUEST, "incomplete inference request").into_response();
-            };
-            if buffer.len() + chunk.len() > MAX_INFERENCE_REQUEST {
-                return too_large();
             }
-            let needed = (buffer.len() + chunk.len()) as u64;
-            if needed > held.bytes() {
-                let more = needed - held.bytes();
-                match proxy
-                    .budget
-                    .reserve_until(more, held.bytes(), deadline)
-                    .await
-                {
-                    Some(reservation) => held.merge(reservation),
-                    None => return busy(&proxy.budget),
-                }
-            }
-            buffer.extend_from_slice(&chunk);
-        }
+        };
         let bytes = Bytes::from(buffer);
+        let size = bytes.len() as u64;
         http.complete = true;
         let oversized = bytes.len() as u64 > RECORD_LIMIT;
         // `inspected` is true only for a body decoded and parsed as JSON.
@@ -574,7 +651,8 @@ async fn forward(State(proxy): State<Proxy>, request: Request) -> Response {
         } else {
             None
         };
-        request_event = proxy.record_request(RequestBody::Ready(value, http, parsed), snapshot);
+        request_event =
+            proxy.record_request(RequestBody::Ready(value, http, parsed, size), snapshot);
         builder = builder.body(bytes);
         upload_reservation = held;
     } else {
@@ -652,4 +730,64 @@ async fn forward(State(proxy): State<Proxy>, request: Request) -> Response {
     *response.status_mut() = status;
     *response.headers_mut() = headers;
     response
+}
+
+#[cfg(test)]
+mod upload_tests {
+    use super::*;
+
+    fn chunks(n: usize, size: usize) -> impl futures_util::Stream<Item = Result<Bytes, ()>> {
+        stream::iter((0..n).map(move |_| Ok(Bytes::from(vec![7u8; size]))))
+    }
+
+    #[tokio::test]
+    async fn the_budget_covers_the_whole_upload_buffer() {
+        let budget = Budget::new(256 * 1024 * 1024);
+        let soon = tokio::time::Instant::now() + std::time::Duration::from_secs(1);
+        // Chunked: capacity grows past the length, and is reserved before it grows.
+        let (buffer, held) = read_upload(chunks(100, 1000), None, &budget, soon)
+            .await
+            .unwrap();
+        assert_eq!(buffer.len(), 100_000);
+        assert!(buffer.capacity() > buffer.len());
+        assert!(
+            held.bytes() >= buffer.capacity() as u64,
+            "reserved {} for an allocation of {}",
+            held.bytes(),
+            buffer.capacity()
+        );
+        // Declared: allocated exactly once.
+        let (buffer, held) = read_upload(chunks(10, 1000), Some(10_000), &budget, soon)
+            .await
+            .unwrap();
+        assert_eq!((buffer.len(), buffer.capacity()), (10_000, 10_000));
+        assert_eq!(held.bytes(), 10_000);
+    }
+
+    #[tokio::test]
+    async fn uploads_that_cannot_fit_are_refused() {
+        let budget = Budget::new(1 << 20);
+        let soon = tokio::time::Instant::now() + std::time::Duration::from_millis(20);
+        let _all = budget.try_reserve(1 << 20).unwrap();
+        assert_eq!(
+            read_upload(chunks(1, 10), None, &budget, soon)
+                .await
+                .unwrap_err(),
+            Upload::Busy
+        );
+        let big = stream::iter([Ok::<_, ()>(Bytes::from(vec![
+            0u8;
+            MAX_INFERENCE_REQUEST + 1
+        ]))]);
+        let roomy = Budget::new(1 << 30);
+        assert_eq!(
+            read_upload(big, None, &roomy, soon).await.unwrap_err(),
+            Upload::TooLarge
+        );
+        let broken = stream::iter([Ok(Bytes::from_static(b"{")), Err(())]);
+        assert_eq!(
+            read_upload(broken, None, &roomy, soon).await.unwrap_err(),
+            Upload::Incomplete
+        );
+    }
 }

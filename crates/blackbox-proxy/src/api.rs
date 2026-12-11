@@ -70,6 +70,7 @@ pub(crate) struct RecorderInfo {
     /// The address the server listens on, when the caller reported it.
     pub listen: Option<std::net::SocketAddr>,
     pub executable: Option<String>,
+    pub quota: Option<std::sync::Arc<crate::quota::Quota>>,
     pub store: Store,
 }
 
@@ -85,6 +86,7 @@ pub(crate) fn recorder_routes(info: RecorderInfo, token: ApiToken) -> Router {
 
 async fn recorder_status(State(info): State<RecorderInfo>) -> Json<RecorderStatus> {
     let budget = info.budget.stats();
+    let quota = info.quota.as_ref().map(|q| q.stats());
     Json(RecorderStatus {
         project: info.store.project_root().display().to_string(),
         executable: info.executable.clone(),
@@ -98,6 +100,9 @@ async fn recorder_status(State(info): State<RecorderInfo>) -> Json<RecorderStatu
         omitted_for_budget: budget.omitted_for_budget,
         omitted_for_queue: budget.omitted_for_queue,
         rejected_uploads: budget.rejected_uploads,
+        storage_quota_bytes: quota.as_ref().map(|q| q.quota_bytes),
+        stored_bytes: quota.as_ref().and_then(|q| q.stored_bytes),
+        omitted_for_quota: quota.map_or(0, |q| q.omitted),
     })
 }
 
@@ -163,6 +168,10 @@ impl IntoResponse for ApiError {
             Self::Store(blackbox_store::Error::NoSnapshot { .. }) => {
                 (StatusCode::CONFLICT, "event has no snapshot")
             }
+            Self::Store(blackbox_store::Error::WorkspaceChanged) => (
+                StatusCode::CONFLICT,
+                "the project changed since the preview; preview the restore again",
+            ),
             Self::Store(ref err) if err.is_not_found() => {
                 (StatusCode::NOT_FOUND, "resource not found")
             }
@@ -249,12 +258,33 @@ async fn branches(
     Ok(Json(store.branches(id).await?))
 }
 
+/// Events returned when no `limit` is given, and the most allowed.
+const EVENTS_DEFAULT: u32 = 2000;
+const EVENTS_MAX: u32 = 5000;
+
+#[derive(Deserialize)]
+struct EventsQuery {
+    limit: Option<u32>,
+    /// Only events older than this event `id`, to page back.
+    before: Option<i64>,
+}
+
+/// The newest events of a session, oldest first. A full page means older
+/// events may remain: ask again with `before` set to the first ID.
 async fn events(
     State(store): State<Store>,
     Path(id): Path<i64>,
+    Query(query): Query<EventsQuery>,
 ) -> Result<Json<Vec<Event>>, ApiError> {
+    let limit = query.limit.unwrap_or(EVENTS_DEFAULT);
+    if !(1..=EVENTS_MAX).contains(&limit) {
+        return Err(ApiError::Client(
+            StatusCode::BAD_REQUEST,
+            "limit must be from 1 to 5000",
+        ));
+    }
     store.session(id).await?;
-    Ok(Json(store.events(id).await?))
+    Ok(Json(store.events_page(id, query.before, limit).await?))
 }
 
 #[derive(Deserialize)]
@@ -311,6 +341,10 @@ struct Restored {
 #[derive(Deserialize)]
 struct SnapshotsQuery {
     limit: Option<u32>,
+    /// Only captures older than this capture `id`, to page back.
+    before: Option<i64>,
+    /// Only captures with this label, such as `pre_rewind_safety`.
+    label: Option<String>,
 }
 
 async fn snapshots(
@@ -324,7 +358,21 @@ async fn snapshots(
             "limit must be from 1 to 1000",
         ));
     }
-    Ok(Json(store.recent_captures(limit).await?))
+    if query
+        .label
+        .as_ref()
+        .is_some_and(|l| l.is_empty() || l.len() > 64)
+    {
+        return Err(ApiError::Client(
+            StatusCode::BAD_REQUEST,
+            "label must be 1 to 64 characters",
+        ));
+    }
+    Ok(Json(
+        store
+            .captures_page(query.label.as_deref(), query.before, limit)
+            .await?,
+    ))
 }
 
 /// Snapshot IDs in paths are full 64-character hashes.
@@ -353,12 +401,31 @@ struct SnapshotRestored {
     safety_snapshot_id: String,
 }
 
+#[derive(Deserialize)]
+struct RestoreQuery {
+    /// The `workspace` fingerprint from the preview. With it, the restore is
+    /// refused with 409 if the project changed since the preview.
+    workspace: Option<String>,
+}
+
 async fn restore(
     State(store): State<Store>,
     Path(id): Path<String>,
+    Query(query): Query<RestoreQuery>,
 ) -> Result<Json<SnapshotRestored>, ApiError> {
     snapshot_id(&id)?;
-    let safety = store.restore_snapshot(&id).await?;
+    let safety = match query.workspace {
+        Some(workspace) => {
+            if workspace.len() != 64 || !workspace.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(ApiError::Client(
+                    StatusCode::BAD_REQUEST,
+                    "workspace must be the 64-character fingerprint from the preview",
+                ));
+            }
+            store.restore_snapshot_previewed(&id, &workspace).await?
+        }
+        None => store.restore_snapshot(&id).await?,
+    };
     Ok(Json(SnapshotRestored {
         snapshot_id: id,
         safety_snapshot_id: safety.snapshot_id,

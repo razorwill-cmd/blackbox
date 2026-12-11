@@ -291,6 +291,9 @@ pub struct ConfigFile {
     pub memory_budget_mib: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub redact: Option<bool>,
+    /// Past this size of stored history, bodies are stored as placeholders.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage_quota_mib: Option<u64>,
     #[serde(default, skip_serializing_if = "ConfigUpstreams::is_empty")]
     pub upstreams: ConfigUpstreams,
 }
@@ -318,6 +321,9 @@ pub struct RecorderSettings {
     pub port: u16,
     pub memory_budget_mib: u64,
     pub redact: bool,
+    /// No quota when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage_quota_mib: Option<u64>,
     pub upstreams: UpstreamUrls,
 }
 
@@ -333,6 +339,10 @@ pub struct UpstreamUrls {
 pub struct RecorderConfig {
     /// The file, relative to the project.
     pub path: String,
+    /// Identifies the file's current text. A save must send it back as
+    /// `If-Match`, so it cannot overwrite changes it has not seen.
+    #[serde(default)]
+    pub revision: String,
     /// What the file sets now.
     pub file: ConfigFile,
     /// What this server is running with.
@@ -367,6 +377,11 @@ pub struct RestorePreview {
     pub protected: Vec<String>,
     /// Paths that already match the snapshot.
     pub unchanged: u64,
+    /// Identifies the workspace this preview compared against: its files,
+    /// links, directories and exclusion rules. Pass it back to the restore so
+    /// the restore is refused if anything changed in between.
+    #[serde(default)]
+    pub workspace: String,
 }
 
 /// `GET /api/storage`: what the project's history occupies on disk.
@@ -452,6 +467,15 @@ pub struct RecorderStatus {
     pub omitted_for_queue: u64,
     /// Inference uploads refused with 503 while waiting for budget.
     pub rejected_uploads: u64,
+    /// The storage quota, when one is set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage_quota_bytes: Option<u64>,
+    /// The stored history's size at the last measurement, with a quota set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stored_bytes: Option<u64>,
+    /// Bodies stored as a placeholder because the quota was reached.
+    #[serde(default)]
+    pub omitted_for_quota: u64,
 }
 
 #[cfg(test)]

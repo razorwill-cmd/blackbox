@@ -17,6 +17,8 @@ pub const DEFAULT_LLAMA: &str = "http://127.0.0.1:8080";
 pub const DEFAULT_MEMORY_BUDGET_MIB: u64 = 512;
 pub const MIN_MEMORY_BUDGET_MIB: u64 = 128;
 pub const MAX_MEMORY_BUDGET_MIB: u64 = 1 << 20;
+pub const MIN_STORAGE_QUOTA_MIB: u64 = blackbox_proxy::MIN_STORAGE_QUOTA >> 20;
+pub const MAX_STORAGE_QUOTA_MIB: u64 = 1 << 24;
 
 /// What the file may set. Unknown keys are an error, so a typo is not
 /// silently ignored.
@@ -31,6 +33,7 @@ pub struct Flags {
     pub port: Option<u16>,
     pub memory_budget_mib: Option<u64>,
     pub redact: Option<bool>,
+    pub storage_quota_mib: Option<u64>,
     pub openai: Option<String>,
     pub anthropic: Option<String>,
     pub llama: Option<String>,
@@ -43,6 +46,7 @@ impl Flags {
             ("port", self.port.is_some()),
             ("memory_budget_mib", self.memory_budget_mib.is_some()),
             ("redact", self.redact.is_some()),
+            ("storage_quota_mib", self.storage_quota_mib.is_some()),
             ("upstreams.openai", self.openai.is_some()),
             ("upstreams.anthropic", self.anthropic.is_some()),
             ("upstreams.llama", self.llama.is_some()),
@@ -60,9 +64,20 @@ pub fn path(project: &Path) -> PathBuf {
 
 /// Read the project's config file, or an empty one if there is none.
 pub fn load(project: &Path) -> Result<File> {
+    load_revision(project).map(|(file, _)| file)
+}
+
+/// The revision of a missing file.
+pub const ABSENT: &str = "absent";
+
+/// The file and a revision naming its exact text: a BLAKE3 hash, or
+/// [`ABSENT`] when there is no file.
+pub fn load_revision(project: &Path) -> Result<(File, String)> {
     let path = path(project);
     let text = match std::fs::symlink_metadata(&path) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(File::default()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok((File::default(), ABSENT.to_owned()));
+        }
         Err(error) => {
             return Err(error).with_context(|| format!("could not read {}", path.display()));
         }
@@ -70,7 +85,9 @@ pub fn load(project: &Path) -> Result<File> {
         Ok(_) => std::fs::read_to_string(&path)
             .with_context(|| format!("could not read {}", path.display()))?,
     };
-    toml::from_str(&text).with_context(|| format!("invalid {}", path.display()))
+    let revision = blake3::hash(text.as_bytes()).to_hex().to_string();
+    let file = toml::from_str(&text).with_context(|| format!("invalid {}", path.display()))?;
+    Ok((file, revision))
 }
 
 /// Flags win over the file, and the file over the defaults.
@@ -84,6 +101,14 @@ pub fn resolve(file: File, flags: Flags) -> Result<Settings> {
             "memory_budget_mib must be between {MIN_MEMORY_BUDGET_MIB} and {MAX_MEMORY_BUDGET_MIB}, not {memory_budget_mib}"
         );
     }
+    let storage_quota_mib = flags.storage_quota_mib.or(file.storage_quota_mib);
+    if let Some(quota) = storage_quota_mib
+        && !(MIN_STORAGE_QUOTA_MIB..=MAX_STORAGE_QUOTA_MIB).contains(&quota)
+    {
+        bail!(
+            "storage_quota_mib must be between {MIN_STORAGE_QUOTA_MIB} and {MAX_STORAGE_QUOTA_MIB}, not {quota}"
+        );
+    }
     let pick = |flag: Option<String>, file: Option<String>, default: &str| {
         flag.or(file).unwrap_or_else(|| default.to_owned())
     };
@@ -91,6 +116,7 @@ pub fn resolve(file: File, flags: Flags) -> Result<Settings> {
         port: flags.port.or(file.port).unwrap_or(DEFAULT_PORT),
         memory_budget_mib,
         redact: flags.redact.or(file.redact).unwrap_or(true),
+        storage_quota_mib,
         upstreams: UpstreamUrls {
             openai: pick(flags.openai, file.upstreams.openai, DEFAULT_OPENAI),
             anthropic: pick(flags.anthropic, file.upstreams.anthropic, DEFAULT_ANTHROPIC),
@@ -134,7 +160,10 @@ pub fn save(project: &Path, file: &File) -> Result<()> {
         "# Blackbox settings for `blackbox start`. Flags override them.\n# Written by Blackbox Studio.\n{}",
         toml::to_string(file)?
     );
-    let temp = dir.join(format!("{CONFIG_FILE}.{}.tmp", std::process::id()));
+    // Unique per write, so overlapping saves never share a temporary file.
+    static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let temp = dir.join(format!("{CONFIG_FILE}.{}.{n}.tmp", std::process::id()));
     std::fs::write(&temp, text).with_context(|| format!("could not write {}", temp.display()))?;
     std::fs::rename(&temp, &path).with_context(|| format!("could not replace {}", path.display()))
 }
@@ -200,5 +229,26 @@ mod tests {
         std::fs::remove_file(path(project.path())).unwrap();
         std::fs::create_dir(path(project.path())).unwrap();
         assert!(load(project.path()).is_err());
+    }
+
+    #[test]
+    fn a_storage_quota_is_optional_and_bounded() {
+        let none = resolve(File::default(), Flags::default()).unwrap();
+        assert_eq!(none.storage_quota_mib, None);
+        let file: File = toml::from_str("storage_quota_mib = 2048\n").unwrap();
+        assert_eq!(
+            resolve(file.clone(), Flags::default())
+                .unwrap()
+                .storage_quota_mib,
+            Some(2048)
+        );
+        let flags = Flags {
+            storage_quota_mib: Some(100),
+            ..Default::default()
+        };
+        assert_eq!(flags.names(), ["storage_quota_mib"]);
+        assert_eq!(resolve(file, flags).unwrap().storage_quota_mib, Some(100));
+        let small: File = toml::from_str("storage_quota_mib = 10\n").unwrap();
+        assert!(check(&small).is_err());
     }
 }

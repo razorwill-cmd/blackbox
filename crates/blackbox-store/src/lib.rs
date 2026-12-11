@@ -34,6 +34,8 @@ pub enum Error {
     Invalid(String),
     #[error(transparent)]
     Worker(#[from] tokio::task::JoinError),
+    #[error("the workspace changed since the restore was previewed")]
+    WorkspaceChanged,
 }
 
 impl Error {

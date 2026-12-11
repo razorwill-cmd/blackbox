@@ -638,6 +638,28 @@ impl Store {
         )
     }
 
+    /// At most `limit` of the session's events, oldest first: the newest
+    /// ones, or with `before` the newest ones older than event `before`.
+    pub async fn events_page(
+        &self,
+        session_id: i64,
+        before: Option<i64>,
+        limit: u32,
+    ) -> Result<Vec<Event>> {
+        let mut page = sqlx::query(
+            "SELECT * FROM events WHERE session_id = ?1 AND (?2 IS NULL OR id < ?2) \
+             ORDER BY id DESC LIMIT ?3",
+        )
+        .bind(session_id)
+        .bind(before)
+        .bind(limit)
+        .try_map(event_row)
+        .fetch_all(&self.pool)
+        .await?;
+        page.reverse();
+        Ok(page)
+    }
+
     pub async fn save_snapshot(&self, manifest: &SnapshotManifest) -> Result<String> {
         Ok(self
             .record_capture(manifest, "checkpoint")
@@ -706,13 +728,28 @@ impl Store {
     }
 
     pub async fn recent_captures(&self, limit: u32) -> Result<Vec<SnapshotRecord>> {
-        Ok(
-            sqlx::query("SELECT * FROM snapshot_history ORDER BY id DESC LIMIT ?")
-                .bind(limit)
-                .try_map(record_row)
-                .fetch_all(&self.pool)
-                .await?,
+        self.captures_page(None, None, limit).await
+    }
+
+    /// Captures newest first, at most `limit`: only those with `label` when
+    /// given, and only those older than capture `before` when given, so a
+    /// caller can page back through the whole history.
+    pub async fn captures_page(
+        &self,
+        label: Option<&str>,
+        before: Option<i64>,
+        limit: u32,
+    ) -> Result<Vec<SnapshotRecord>> {
+        Ok(sqlx::query(
+            "SELECT * FROM snapshot_history WHERE (?1 IS NULL OR label = ?1) \
+             AND (?2 IS NULL OR id < ?2) ORDER BY id DESC LIMIT ?3",
         )
+        .bind(label)
+        .bind(before)
+        .bind(limit)
+        .try_map(record_row)
+        .fetch_all(&self.pool)
+        .await?)
     }
 
     pub async fn snapshot_history(&self) -> Result<Vec<SnapshotRecord>> {

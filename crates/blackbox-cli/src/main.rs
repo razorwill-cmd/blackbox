@@ -48,6 +48,12 @@ enum Command {
         /// inference uploads get 503; traffic is never slowed [default: 512]
         #[arg(long, value_name = "MIB")]
         memory_budget: Option<u64>,
+        /// Stored history (.blackbox's database and files) past which request
+        /// and response bodies are stored as size placeholders, in MiB
+        /// (minimum 64). Checkpoints and token usage are still recorded
+        /// [default: no quota]
+        #[arg(long, value_name = "MIB")]
+        storage_quota: Option<u64>,
         /// Store request and response bodies exactly as sent. By default,
         /// known credential formats are replaced with [REDACTED] before storage.
         #[arg(long, conflicts_with = "redact")]
@@ -111,6 +117,7 @@ async fn main() -> Result<()> {
             anthropic_upstream,
             llama_upstream,
             memory_budget,
+            storage_quota,
             no_redact,
             redact,
         } => {
@@ -118,6 +125,7 @@ async fn main() -> Result<()> {
                 port,
                 memory_budget_mib: memory_budget,
                 redact: (redact || no_redact).then_some(redact),
+                storage_quota_mib: storage_quota,
                 openai: openai_upstream,
                 anthropic: anthropic_upstream,
                 llama: llama_upstream,
@@ -130,6 +138,10 @@ async fn main() -> Result<()> {
                 llama: &settings.upstreams.llama,
             })?
             .with_memory_budget(settings.memory_budget_mib << 20);
+            let proxy = match settings.storage_quota_mib {
+                Some(mib) => proxy.with_storage_quota(mib << 20),
+                None => proxy,
+            };
             let listener =
                 tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await?;
             let proxy = proxy.with_listen_address(listener.local_addr()?);
@@ -154,6 +166,7 @@ async fn main() -> Result<()> {
                         project: project.clone(),
                         flags,
                         running: settings.clone(),
+                        lock: Default::default(),
                     },
                     token.clone(),
                 ))

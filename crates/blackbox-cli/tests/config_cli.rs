@@ -158,11 +158,45 @@ async fn the_dashboard_reads_and_saves_checked_settings_for_the_next_start() {
     assert_eq!(config["running"]["memory_budget_mib"], 384);
     assert_eq!(config["flags"], serde_json::json!(["memory_budget_mib"]));
     assert_eq!(config["defaults"]["port"], 8787);
+    let first = config["revision"].as_str().unwrap().to_owned();
+    assert_eq!(first.len(), 64, "{first}");
 
+    // A save must name the revision it read.
     let saved = format!(r#"{{"port":{port},"memory_budget_mib":200,"redact":false}}"#);
     let response = send(port, "PUT", "/api/config", &auth, &saved).await;
+    assert!(response.starts_with("HTTP/1.1 428"), "{response}");
+    let stale = format!("{auth}If-Match: \"{}\"\r\n", "0".repeat(64));
+    let response = send(port, "PUT", "/api/config", &stale, &saved).await;
+    assert!(response.starts_with("HTTP/1.1 412"), "{response}");
+
+    // Two saves based on the same read: exactly one wins, the other is refused.
+    let current = format!("{auth}If-Match: \"{first}\"\r\n");
+    let other = format!(r#"{{"port":{port},"memory_budget_mib":300}}"#);
+    let (a, b) = tokio::join!(
+        send(port, "PUT", "/api/config", &current, &saved),
+        send(port, "PUT", "/api/config", &current, &other)
+    );
+    let won = [&a, &b]
+        .iter()
+        .filter(|r| r.starts_with("HTTP/1.1 200"))
+        .count();
+    let lost = [&a, &b]
+        .iter()
+        .filter(|r| r.starts_with("HTTP/1.1 412"))
+        .count();
+    assert_eq!((won, lost), (1, 1), "{a}\n{b}");
+    // Save the masking change on top of whichever won.
+    let response = send(port, "GET", "/api/config", &auth, "").await;
+    let revision = body(&response)["revision"].as_str().unwrap().to_owned();
+    assert_ne!(revision, first);
+    let current = format!("{auth}If-Match: {revision}\r\n");
+    let response = send(port, "PUT", "/api/config", &current, &saved).await;
     assert!(response.starts_with("HTTP/1.1 200"), "{response}");
     let config = body(&response);
+    let current = format!(
+        "{auth}If-Match: {}\r\n",
+        config["revision"].as_str().unwrap()
+    );
     // Saved for the next start: masking off, but the flag still wins the budget.
     assert_eq!(config["running"]["redact"], true);
     assert_eq!(config["next"]["redact"], false);
@@ -180,10 +214,10 @@ async fn the_dashboard_reads_and_saves_checked_settings_for_the_next_start() {
         r#"{"upstreams":{"openai":"ftp://example.com"}}"#,
         r#"{"upstreams":{"llama":"http://127.0.0.1:8080/?x=1"}}"#,
     ] {
-        let response = send(port, "PUT", "/api/config", &auth, bad).await;
+        let response = send(port, "PUT", "/api/config", &current, bad).await;
         assert!(response.starts_with("HTTP/1.1 400"), "{bad}: {response}");
     }
-    let response = send(port, "PUT", "/api/config", &auth, r#"{"prot":1}"#).await;
+    let response = send(port, "PUT", "/api/config", &current, r#"{"prot":1}"#).await;
     assert!(response.starts_with("HTTP/1.1 422"), "{response}");
     assert_eq!(
         fs::read_to_string(root.join(".blackbox/config.toml")).unwrap(),
@@ -192,9 +226,16 @@ async fn the_dashboard_reads_and_saves_checked_settings_for_the_next_start() {
 
     let response = send(port, "PUT", "/api/config", "", &saved).await;
     assert!(response.starts_with("HTTP/1.1 401"), "{response}");
-    let foreign = format!("{auth}Origin: http://evil.example\r\n");
+    let foreign = format!("{current}Origin: http://evil.example\r\n");
     let response = send(port, "PUT", "/api/config", &foreign, &saved).await;
     assert!(response.starts_with("HTTP/1.1 403"), "{response}");
+
+    let leftovers: Vec<_> = fs::read_dir(root.join(".blackbox"))
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+        .collect();
+    assert!(leftovers.is_empty(), "{leftovers:?}");
 
     // The recorder names its project and executable, for setup commands.
     let response = send(port, "GET", "/api/recorder", &auth, "").await;

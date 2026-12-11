@@ -14,6 +14,7 @@ pub fn TimelinePage(recorder: Recorder) -> impl IntoView {
     });
     view! {
         <PageHeader title="Timeline" subtitle/>
+        <crate::app::OlderHistory recorder what="Filters and steps cover the loaded events."/>
         <Timeline recorder/>
         <Inspector recorder/>
     }

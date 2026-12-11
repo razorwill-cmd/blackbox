@@ -148,7 +148,7 @@ pub fn RecorderHealth(recorder: Recorder) -> impl IntoView {
         {move || status.get().map(|s| {
             let used = if s.budget_bytes == 0 { 0.0 } else { s.reserved_bytes as f64 / s.budget_bytes as f64 * 100.0 };
             let peak = if s.budget_bytes == 0 { 0.0 } else { s.high_water_bytes as f64 / s.budget_bytes as f64 * 100.0 };
-            let dropped = s.omitted_for_budget + s.omitted_for_queue + s.rejected_uploads;
+            let dropped = s.omitted_for_budget + s.omitted_for_queue + s.rejected_uploads + s.omitted_for_quota;
             let session = s.session_id;
             view!{
                 <section class="metrics" aria-label="Recorder">
@@ -161,9 +161,10 @@ pub fn RecorderHealth(recorder: Recorder) -> impl IntoView {
                     <article class="metric" title="Credential formats such as API keys are masked before bodies are stored."><div class="metric-label">"Secret masking"</div>
                         <strong class="metric-value">{if s.redact { "On" } else { "Off" }}</strong>
                         <small class="metric-detail">{if s.redact { "Known credentials stored as [REDACTED]" } else { "Bodies stored exactly as sent" }}</small></article>
-                    <article class="metric" class:alert={dropped > 0} title="Bodies stored only by size, and uploads refused, because memory ran short."><div class="metric-label">"Dropped captures"</div>
+                    <article class="metric" class:alert={dropped > 0} title="Bodies stored only by size, and uploads refused, because memory or the storage quota ran short."><div class="metric-label">"Dropped captures"</div>
                         <strong class="metric-value">{count(dropped)}</strong>
-                        <small class="metric-detail">{format!("{} budget · {} queue · {} refused", s.omitted_for_budget, s.omitted_for_queue, s.rejected_uploads)}</small></article>
+                        <small class="metric-detail">{format!("{} budget · {} queue · {} refused{}", s.omitted_for_budget, s.omitted_for_queue, s.rejected_uploads,
+                            if s.storage_quota_bytes.is_some() { format!(" · {} quota", s.omitted_for_quota) } else { String::new() })}</small></article>
                 </section>
                 <section class="panel" aria-label="Memory budget">
                     <div class="panel-head"><div class="heading"><Icon name="gauge"/><h2>"Memory budget"</h2></div>
@@ -179,11 +180,28 @@ pub fn RecorderHealth(recorder: Recorder) -> impl IntoView {
                         <p class="note">"These figures are the recorder's own accounting of memory held for bodies, not the process's total memory. HTTP buffers and allocator overhead come on top."</p>
                     </div>
                 </section>
+                {s.storage_quota_bytes.map(|quota| {
+                    let stored = s.stored_bytes;
+                    let over = stored.is_some_and(|b| b >= quota);
+                    let pct = stored.map_or(0.0, |b| (b as f64 / quota as f64 * 100.0).min(100.0));
+                    view!{<section class="panel" aria-label="Storage quota">
+                        <div class="panel-head"><div class="heading"><Icon name="disk"/><h2>"Storage quota"</h2></div>
+                            <small>{match stored { Some(b) => format!("{} of {} stored", mib(b), mib(quota)), None => format!("— of {} stored (measuring)", mib(quota)) }}</small></div>
+                        <div class="budget">
+                            {over.then(|| view!{<div class="banner warn" role="status">"Over the quota: new request and response bodies are stored as placeholders. Checkpoints and token usage are still recorded. Free space on the "<a href=Page::Storage.hash()>"Storage"</a>" page, or raise the quota under "<a href=Page::Settings.hash()>"Settings"</a>"."</div>})}
+                            <div class="meter" role="meter" aria-label="Stored history against the quota" aria-valuemin="0" aria-valuemax=quota aria-valuenow=stored.unwrap_or(0)
+                                aria-valuetext=stored.map_or_else(|| "Not measured yet".to_owned(), |b| format!("{} of {}", mib(b), mib(quota)))>
+                                <i style:width=format!("{pct:.1}%")></i></div>
+                            <p class="note">"Measured every 10 seconds: the database and stored file contents in "<code>".blackbox"</code>"."</p>
+                        </div>
+                    </section>}
+                })}
                 {(dropped > 0).then(|| view!{<section class="panel" aria-label="Troubleshooting"><div class="panel-head"><div class="heading"><Icon name="info"/><h2>"Why captures were dropped"</h2></div></div>
                     <ul class="tips">
                         {(s.omitted_for_budget > 0).then(|| view!{<li>"The memory budget filled up, so some bodies were stored only by size. Traffic was not slowed. Raise the budget with "<code>"blackbox start --memory-budget <MiB>"</code>" or "<code>"memory_budget_mib"</code>" in "<code>".blackbox/config.toml"</code>"."</li>})}
                         {(s.omitted_for_queue > 0).then(|| view!{<li>"A stream outpaced the recorder by more than 16 MiB, so its copy was dropped while forwarding continued. This usually means the disk is slow or busy."</li>})}
                         {(s.rejected_uploads > 0).then(|| view!{<li>"Some inference uploads got 503 because no budget freed up in time. Agents normally retry; a larger budget avoids it."</li>})}
+                        {(s.omitted_for_quota > 0).then(|| view!{<li>"The stored history reached its storage quota, so some bodies were stored only by size. Their token usage was still recorded. Run garbage collection on the Storage page or raise "<code>"storage_quota_mib"</code>"."</li>})}
                     </ul></section>})}
             }
         })}

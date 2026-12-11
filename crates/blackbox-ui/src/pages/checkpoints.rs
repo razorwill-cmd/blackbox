@@ -1,7 +1,7 @@
 //! Every checkpoint in the open session, comparison between any two, and the
 //! recovery flow: preview what a restore changes, confirm, then undo it from
 //! the safety snapshot the restore saved.
-use blackbox_core::{ChangeKind, RestorePreview, SnapshotDiff, SnapshotRecord};
+use blackbox_core::{ChangeKind, PRE_REWIND_SAFETY, RestorePreview, SnapshotDiff, SnapshotRecord};
 use gloo_net::http::Request;
 use leptos::{prelude::*, task::spawn_local};
 use serde::Deserialize;
@@ -74,11 +74,58 @@ pub fn Checkpoints(recorder: Recorder) -> impl IntoView {
     let safety = LocalResource::new(move || {
         reload.track();
         async move {
-            get::<Vec<SnapshotRecord>>("/api/snapshots?limit=200")
-                .await
-                .map_err(|e| e.to_string())
+            get::<Vec<SnapshotRecord>>(&format!(
+                "/api/snapshots?label={PRE_REWIND_SAFETY}&limit={SAFETY_PAGE}"
+            ))
+            .await
+            .map_err(|e| e.to_string())
         }
     });
+    // Older pages, appended by "Show older". Reloading starts over; the
+    // generation keeps a page that arrives after a reload from being added.
+    let older = RwSignal::new(Vec::<SnapshotRecord>::new());
+    let older_done = RwSignal::new(false);
+    let older_busy = RwSignal::new(false);
+    let older_error = RwSignal::new(None::<String>);
+    let generation = RwSignal::new(0u32);
+    Effect::new(move |_| {
+        reload.track();
+        generation.update(|g| *g += 1);
+        older.set(Vec::new());
+        older_done.set(false);
+        older_error.set(None);
+    });
+    let show_older = move |_| {
+        let last = older
+            .with_untracked(|o| o.last().map(|r| r.id))
+            .or_else(|| {
+                safety.with_untracked(|s| {
+                    s.as_ref()
+                        .and_then(|s| s.as_ref().ok())
+                        .and_then(|s| s.last().map(|r| r.id))
+                })
+            });
+        let Some(before) = last else { return };
+        let mine = generation.get_untracked();
+        older_busy.set(true);
+        spawn_local(async move {
+            let page = get::<Vec<SnapshotRecord>>(&format!(
+                "/api/snapshots?label={PRE_REWIND_SAFETY}&limit={SAFETY_PAGE}&before={before}"
+            ))
+            .await;
+            if generation.get_untracked() == mine {
+                match page {
+                    Ok(page) => {
+                        older_done.set(page.len() < SAFETY_PAGE);
+                        older.update(|o| o.extend(page));
+                        older_error.set(None);
+                    }
+                    Err(e) => older_error.set(Some(format!("Could not load older snapshots. {e}"))),
+                }
+            }
+            older_busy.set(false);
+        });
+    };
     let subtitle = Signal::derive(move || {
         let n = rows.with(Vec::len);
         match recorder.session.get() {
@@ -101,6 +148,7 @@ pub fn Checkpoints(recorder: Recorder) -> impl IntoView {
         </PageHeader>
         <p class="note">"A checkpoint is a snapshot of your project's files. Restoring one saves your current files first as a "
             <b>"safety snapshot"</b>", so every restore can be undone. Checkpoints with identical files share one stored snapshot."</p>
+        <crate::app::OlderHistory recorder what="Older checkpoints appear here once loaded."/>
         <ReceiptBanner receipt target/>
         <div class="split recovery">
             <section class="panel table-panel" aria-label="Checkpoints">
@@ -145,8 +193,11 @@ pub fn Checkpoints(recorder: Recorder) -> impl IntoView {
             {move || match safety.get() {
                 None => view!{<p class="quiet" role="status">"Loading…"</p>}.into_any(),
                 Some(Err(e)) => view!{<div class="banner danger" role="alert">{format!("Could not load snapshots. {e}")}</div>}.into_any(),
-                Some(Ok(all)) => {
-                    let list: Vec<_> = all.into_iter().filter(|r| r.label == blackbox_core::PRE_REWIND_SAFETY).collect();
+                Some(Ok(first)) => {
+                    let first_full = first.len() == SAFETY_PAGE;
+                    let mut list = first;
+                    list.extend(older.get());
+                    let more = first_full && !older_done.get();
                     if list.is_empty() {
                         view!{<div class="empty"><Icon name="undo"/><b>"No restores yet"</b></div>}.into_any()
                     } else {
@@ -164,7 +215,11 @@ pub fn Checkpoints(recorder: Recorder) -> impl IntoView {
                                     <td><button class="button" on:click=move |_| target.set(Some(chosen.clone()))>"Preview restore"</button></td>
                                 </tr>}
                             }).collect_view()}</tbody>
-                        </table>}.into_any()
+                        </table>
+                        {more.then(|| view!{<div class="pad"><button class="button" disabled=move || older_busy.get() on:click=show_older>
+                            {move || if older_busy.get() { "Loading…" } else { "Show older safety snapshots" }}</button></div>})}
+                        {move || older_error.get().map(|e| view!{<div class="banner danger" role="alert">{e}</div>})}
+                        }.into_any()
                     }
                 }
             }}
@@ -201,6 +256,9 @@ fn ReceiptBanner(
     })
     }
 }
+
+/// Safety snapshots fetched at a time.
+const SAFETY_PAGE: usize = 50;
 
 /// Preview, confirm and run a restore of the chosen snapshot.
 #[component]
@@ -247,15 +305,23 @@ fn RestorePanel(
         if busy.get_untracked() {
             return;
         }
+        // The state the shown preview compared against. The server refuses
+        // the restore if the project has changed since.
+        let Some(Ok(shown)) = current.get_untracked() else {
+            return;
+        };
         busy.set(true);
         confirming.set(false);
         error.set(None);
         spawn_local(async move {
             let result: Result<Restored, ApiError> = async {
                 decode(
-                    Request::post(&format!("/api/snapshots/{}/restore", t.snapshot))
-                        .send()
-                        .await?,
+                    Request::post(&format!(
+                        "/api/snapshots/{}/restore?workspace={}",
+                        t.snapshot, shown.workspace
+                    ))
+                    .send()
+                    .await?,
                 )
                 .await
             }
@@ -265,6 +331,11 @@ fn RestorePanel(
                     title: t.title.clone(),
                     safety: done.safety_snapshot_id,
                 })),
+                Err(e) if e.to_string().starts_with("HTTP 409") => error.set(Some(
+                    "Nothing was restored: your files changed after this preview. \
+                     Check the updated preview below, then confirm again."
+                        .to_owned(),
+                )),
                 Err(e) => error.set(Some(format!(
                     "Restore failed; the workspace was rolled back. {e}"
                 ))),

@@ -55,6 +55,7 @@ Instead of repeating flags, put the project's `blackbox start` settings in `.bla
 port = 8787
 memory_budget_mib = 512
 redact = true
+# storage_quota_mib = 4096   # optional; no quota by default
 
 [upstreams]
 openai = "https://api.openai.com"
@@ -62,7 +63,7 @@ anthropic = "https://api.anthropic.com"
 llama = "http://127.0.0.1:8080"
 ```
 
-Flags override the file, and the file overrides the built-in defaults. `--redact` turns masking back on when the file sets `redact = false`. Studio's **Settings** page reads and writes the same file while `start` runs, through `GET` and `PUT /api/config`. It checks a change the way `start` would (port 1 to 65535, budget from 128 MiB, HTTP(S) upstreams without a query or fragment) and writes it atomically, which drops any comments. Saved changes apply at the next `start`; the page marks settings a flag overrides and those that differ from what is running, and asks for confirmation before turning masking off. Run `blackbox config --project .` to print the settings `start` would use, in the same format. An unknown key, a wrong type, a budget below 128 MiB or a file that is not a regular file stops `start` with an error naming the file. The file is read once at start, and because it is inside `.blackbox`, snapshots never capture it and rewinds never change it.
+Flags override the file, and the file overrides the built-in defaults. `--redact` turns masking back on when the file sets `redact = false`. Studio's **Settings** page reads and writes the same file while `start` runs, through `GET` and `PUT /api/config`. It checks a change the way `start` would (port 1 to 65535, budget from 128 MiB, quota from 64 MiB, HTTP(S) upstreams without a query or fragment) and writes it atomically, which drops any comments. Saves are taken one at a time, and each must send back the `revision` its `GET` returned as `If-Match`: if the file changed in between, from another tab or a hand edit, the save is refused with `412` and the page offers to reload, so it never overwrites changes it has not seen. Saved changes apply at the next `start`; the page marks settings a flag overrides and those that differ from what is running, and asks for confirmation before turning masking off. Run `blackbox config --project .` to print the settings `start` would use, in the same format. An unknown key, a wrong type, a budget below 128 MiB or a file that is not a regular file stops `start` with an error naming the file. The file is read once at start, and because it is inside `.blackbox`, snapshots never capture it and rewinds never change it.
 
 For generation requests, Blackbox inspects the submitted body before contacting the provider. It commits one `pre_tool_call` checkpoint per tool-enabled turn, even when the model ultimately replies with text. Calls in the same turn share that checkpoint. The checkpoint, request, and response events reference the same manifest. Blackbox also takes a checkpoint when an inference payload cannot be inspected. A checkpoint failure stops dispatch. Checkpoint time is part of request startup.
 
@@ -87,7 +88,11 @@ One budget, 512 MiB by default, covers everything the recorder holds in memory f
 - An inference upload waits up to 10 seconds for room, then gets `503 Service Unavailable` with `Retry-After: 5`. It never reaches the provider.
 - A finished capture waits up to 30 seconds for room to be decoded and parsed, then is stored as the same placeholder.
 
-Every wait ends, so a full budget cannot hang the proxy. `GET /api/recorder`, behind the API token, reports the budget, current and peak reservations, and how many bodies were omitted or uploads refused. The figures are accounting, not a hard limit on process memory: HTTP buffers, allocator overhead and JSON that expands beyond the estimate add to them.
+Buffered inference uploads reserve their full allocation, not just the bytes received: a declared size is allocated exactly, and a chunked upload reserves before its buffer grows. Every wait ends, so a full budget cannot hang the proxy. `GET /api/recorder`, behind the API token, reports the budget, current and peak reservations, and how many bodies were omitted or uploads refused. The figures are accounting, not a hard limit on process memory: HTTP buffers, allocator overhead and JSON that expands beyond the estimate add to them.
+
+### Storage quota
+
+By default the stored history in `.blackbox` grows until you collect garbage. Set `storage_quota_mib` in the config file, or `blackbox start --storage-quota <MiB>` (minimum 64), to cap what recording adds. Every 10 seconds Blackbox measures the database and stored file contents; while they are at or over the quota, request and response bodies are stored as `{"omitted": "storage quota reached; body not recorded", "bytes": n}`. Everything else continues: traffic is never blocked, checkpoints are still taken so restores keep working, and token usage is still read from each response. Checkpoints themselves still add to the store, so the quota is a soft limit, and traffic within one 10-second interval can pass it. `GET /api/recorder` reports the quota, the last measured size and how many bodies were left out, and **Recorder health** shows them. Garbage collection on the **Storage** page frees space; recording resumes at the next measurement below the quota.
 
 Providers do not report cost, so the dashboard shows an estimate. For each Anthropic response, Blackbox reads the model and the usage block, then prices uncached input, cache reads, 5-minute and 1-hour cache writes, and output at the Anthropic API list price for that model, including fast mode and Claude Haiku 5.5's long-prompt rate. The table lives in `crates/blackbox-proxy/src/pricing.rs`, so update it when prices change. Bedrock and Vertex bill at their own rates. Models missing from the table and OpenAI-compatible upstreams stay unpriced, and llama.cpp responses count as $0. Recordings made before this release show no cost.
 
@@ -100,17 +105,17 @@ Providers do not report cost, so the dashboard shows an estimate. For each Anthr
 | GET | `/api/recorder` | The project directory and, under `blackbox start`, the executable's path; the session and branch the proxy records into, its start time, whether secrets are masked, and the memory budget figures |
 | GET | `/api/stats/sessions` | Per-session totals: events by kind, branches, failed and incomplete responses, and reported tokens and estimated cost with the counts needed to tell partial totals (`usage_expected`, `usage_reported`, `priced`). No bodies |
 | GET | `/api/sessions/{id}/branches` | Branches in the session |
-| GET / POST | `/api/sessions/{id}/events` | List events, or capture a manual checkpoint with `{"branch_id":1}` |
+| GET / POST | `/api/sessions/{id}/events` | The session's newest events, oldest first: `?limit=` from 1 to 5000, default 2000, and `?before=` an event ID to page back. A full page means older events may remain. Or capture a manual checkpoint with `{"branch_id":1}` |
 | GET | `/api/snapshots/{id}/diff` | Historical file diffs. Use `?base={snapshot_id}` for an explicit baseline or `?base=` for an empty tree |
 | POST | `/api/sessions/{id}/rewind/{event_id}` | Restore the event's manifest and return the full pre-rewind safety snapshot ID |
-| GET | `/api/snapshots` | Recorded captures, newest first, with their labels (`checkpoint`, `pre_rewind_safety`). `?limit=` from 1 to 1000, default 200 |
-| GET | `/api/snapshots/{id}/restore-preview` | What a full restore of the snapshot would change now: `changes` (each path `added`, `modified` or `deleted`), `protected` paths it leaves alone because exclusions cover them now or covered them when the snapshot was taken, and the `unchanged` count. Reads the workspace without writing anything |
-| POST | `/api/snapshots/{id}/restore` | Restore any recorded snapshot, such as a safety snapshot to undo a rewind. Returns the new safety snapshot ID |
+| GET | `/api/snapshots` | Recorded captures, newest first, with their labels (`checkpoint`, `pre_rewind_safety`). `?limit=` from 1 to 1000, default 200; `?before=` a capture `id` to page back; `?label=` to list one kind |
+| GET | `/api/snapshots/{id}/restore-preview` | What a full restore of the snapshot would change now: `changes` (each path `added`, `modified` or `deleted`), `protected` paths it leaves alone because exclusions cover them now or covered them when the snapshot was taken, the `unchanged` count, and a `workspace` fingerprint of the files it compared against. Reads the workspace without writing anything |
+| POST | `/api/snapshots/{id}/restore` | Restore any recorded snapshot, such as a safety snapshot to undo a rewind. Returns the new safety snapshot ID. With `?workspace=` set to a preview's fingerprint, the restore is refused with `409`, changing nothing, if any file, link, folder or exclusion rule changed since that preview. Studio always sends it |
 | GET | `/api/storage` | Database and stored-content sizes, object, snapshot, capture and safety-capture counts, the snapshots timeline events use, and the oldest capture time |
 | GET | `/api/gc` | Preview garbage collection: what would be removed and freed. `?prune_older_than_days=` (1 to 36500) also counts old unreferenced captures |
 | POST | `/api/gc` | Run it, with `{"confirm":true}` and optionally `"prune_older_than_days"`. Without `confirm` nothing is deleted |
-| GET | `/api/config` | The `.blackbox/config.toml` contents, the settings running now, those the next `start` with the same flags would use, the defaults, and which settings flags set. `409` if the file is invalid. Served by `blackbox start` only |
-| PUT | `/api/config` | Replace the file with a JSON object of the same keys (`port`, `memory_budget_mib`, `redact`, `upstreams`). Unknown keys are refused with `422`, invalid values with `400`; returns the same report as `GET` |
+| GET | `/api/config` | The `.blackbox/config.toml` contents, its `revision`, the settings running now, those the next `start` with the same flags would use, the defaults, and which settings flags set. `409` if the file is invalid. Served by `blackbox start` only |
+| PUT | `/api/config` | Replace the file with a JSON object of the same keys (`port`, `memory_budget_mib`, `redact`, `storage_quota_mib`, `upstreams`). Requires `If-Match` with the `revision` from `GET` (`428` without it, `412` if the file changed). Unknown keys are refused with `422`, invalid values with `400`; returns the same report as `GET` |
 | GET | `/api/privacy` | Whether the token is required, the listening address and whether it is loopback only, whether secrets are masked, and the built-in and `.blackboxignore` exclusions, with any error that stops checkpoints |
 | WebSocket | `/ws` | New sessions, branches, and events in database commit order from the proxy and MCP writers |
 
@@ -207,6 +212,8 @@ Recorder processes coordinate filesystem operations through a shared advisory lo
 cargo test --workspace
 cargo clippy --workspace -- -D warnings
 ```
+
+One test opens Studio in headless Chrome or Chromium, signs in and checks that its pages render with live data. It looks for `google-chrome` or `chromium` on `PATH`, or the browser named by `BLACKBOX_BROWSER`, and is skipped without one. CI sets `BLACKBOX_REQUIRE_BROWSER=1`, so there it fails instead of skipping.
 
 ## License
 

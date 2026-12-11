@@ -79,6 +79,7 @@ struct Proxy {
     client: Client,
     recordings: TaskTracker,
     finalizing: Arc<Semaphore>,
+    buffering: Arc<Semaphore>,
     base: String,
     provider: Provider,
     store: Store,
@@ -97,11 +98,17 @@ pub struct RecordingProxy {
     origins: [(Provider, Url); 3],
     recordings: TaskTracker,
     finalizing: Arc<Semaphore>,
+    buffering: Arc<Semaphore>,
 }
 
-/// Captured bodies are parsed and persisted at most this many at a time, which
-/// bounds the recorder's peak memory independently of the number of streams.
+/// Captured bodies are parsed and persisted at most this many at a time.
 const FINALIZERS: usize = 2;
+
+/// Inference requests are read whole so their tools can be checked before
+/// dispatch. Larger ones are refused with 413; at most `BUFFERING` are read
+/// and inspected at once, which bounds that phase to 4 x 64 MiB.
+pub const MAX_INFERENCE_REQUEST: usize = 64 * 1024 * 1024;
+const BUFFERING: usize = 4;
 
 impl RecordingProxy {
     pub fn new(upstreams: Upstreams<'_>) -> Result<Self, Error> {
@@ -133,6 +140,7 @@ impl RecordingProxy {
             origins,
             recordings: TaskTracker::new(),
             finalizing: Arc::new(Semaphore::new(FINALIZERS)),
+            buffering: Arc::new(Semaphore::new(BUFFERING)),
         })
     }
 
@@ -143,6 +151,7 @@ impl RecordingProxy {
                 client: self.client.clone(),
                 recordings: self.recordings.clone(),
                 finalizing: self.finalizing.clone(),
+                buffering: self.buffering.clone(),
                 base: url.as_str().trim_end_matches('/').into(),
                 provider: *provider,
                 store: store.clone(),
@@ -207,6 +216,17 @@ fn metadata(method: &Method, path: &str, headers: &HeaderMap) -> HttpMetadata {
         content_encoding: text(header::CONTENT_ENCODING),
         complete: false,
     }
+}
+
+fn too_large() -> Response {
+    (
+        StatusCode::PAYLOAD_TOO_LARGE,
+        format!(
+            "inference request exceeds the {} MiB proxy limit",
+            MAX_INFERENCE_REQUEST >> 20
+        ),
+    )
+        .into_response()
 }
 
 fn content_length(headers: &HeaderMap) -> Option<u64> {
@@ -357,12 +377,27 @@ async fn forward(State(proxy): State<Proxy>, request: Request) -> Response {
     if parts.method == Method::POST && generation_endpoint(parts.uri.path()) {
         // Inspect tool declarations before starting inference. The saved state
         // must predate even a tool call contained in the first response frame.
-        let bytes = match axum::body::to_bytes(body, usize::MAX).await {
-            Ok(bytes) => bytes,
-            Err(_) => {
+        if content_length(&headers).is_some_and(|len| len > MAX_INFERENCE_REQUEST as u64) {
+            return too_large();
+        }
+        let buffering = proxy
+            .buffering
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("never closed");
+        let mut upload = body.into_data_stream();
+        let mut buffer = Vec::new();
+        while let Some(chunk) = upload.next().await {
+            let Ok(chunk) = chunk else {
                 return (StatusCode::BAD_REQUEST, "incomplete inference request").into_response();
+            };
+            if buffer.len() + chunk.len() > MAX_INFERENCE_REQUEST {
+                return too_large();
             }
-        };
+            buffer.extend_from_slice(&chunk);
+        }
+        let bytes = Bytes::from(buffer);
         http.complete = true;
         let oversized = bytes.len() as u64 > RECORD_LIMIT;
         let (value, http) = if oversized {
@@ -379,6 +414,7 @@ async fn forward(State(proxy): State<Proxy>, request: Request) -> Response {
             };
             inspected
         };
+        drop(buffering);
         // A body too large to record cannot be checked for tools: checkpoint anyway.
         let snapshot = if oversized || tools_enabled(&value) {
             match proxy

@@ -3,6 +3,8 @@ name = "blackbox-proxy"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+license.workspace = true
+repository.workspace = true
 
 [dependencies]
 async-stream.workspace = true

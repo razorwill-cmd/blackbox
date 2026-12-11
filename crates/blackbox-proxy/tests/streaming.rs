@@ -566,6 +566,62 @@ async fn oversized_bodies_pass_through_whole_but_record_only_their_size() {
 }
 
 #[tokio::test]
+async fn inference_requests_over_the_cap_are_refused_before_dispatch() {
+    let root = tempdir().unwrap();
+    let store = Store::open(root.path()).await.unwrap();
+    let (session, branch) = store.create_session("cap").await.unwrap();
+    let mut servers = JoinSet::new();
+    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen = hits.clone();
+    let upstream = listen(
+        Router::new().fallback(move || {
+            seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            async { "unexpected" }
+        }),
+        &mut servers,
+    )
+    .await;
+    let app = router(
+        store.clone(),
+        &branch,
+        Upstreams {
+            anthropic: &upstream,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let addr = format!("{}/anthropic/v1/messages", listen(app, &mut servers).await);
+    let big = vec![b'x'; blackbox_proxy::MAX_INFERENCE_REQUEST + 1];
+    // Declared length: refused from the header alone.
+    let declared = Client::new()
+        .post(&addr)
+        .body(big.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(declared.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    // Chunked upload with no length: refused once the cap is crossed.
+    let chunks = big
+        .chunks(1024 * 1024)
+        .map(|c| Ok::<_, std::io::Error>(Bytes::copy_from_slice(c)))
+        .collect::<Vec<_>>();
+    let chunked = Client::new()
+        .post(&addr)
+        .body(reqwest::Body::wrap_stream(futures_util::stream::iter(
+            chunks,
+        )))
+        .send()
+        .await;
+    // The proxy may answer before the client finishes sending.
+    if let Ok(response) = chunked {
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    }
+    sleep(Duration::from_millis(100)).await;
+    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert!(store.events(session.id).await.unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn many_concurrent_exchanges_all_record_with_bounded_finalizers() {
     let root = tempdir().unwrap();
     let store = Store::open(root.path()).await.unwrap();

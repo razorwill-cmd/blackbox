@@ -15,7 +15,7 @@ cargo build --release --locked
 
 Open [the dashboard](http://127.0.0.1:8787/) in a browser. Trunk generates the assets in `crates/blackbox-ui/dist/`; rebuilding the CLI embeds them with `rust-embed`. You can copy the binary to another directory and run it by itself.
 
-If `dist/` is missing, the CLI build script runs `trunk build --release --locked` itself, so a fresh checkout also builds with plain Cargo. Trunk and the `wasm32-unknown-unknown` target must be installed. Set `BLACKBOX_TRUNK` to use a Trunk binary that is not on `PATH`. To install from the repository (it is private, so Git needs access to it):
+If `dist/` is missing, the CLI build script runs `trunk build --release --locked` itself, so a fresh checkout also builds with plain Cargo. Trunk and the `wasm32-unknown-unknown` target must be installed. Set `BLACKBOX_TRUNK` to use a Trunk binary that is not on `PATH`. To install from the repository:
 
 ```sh
 cargo install --git https://github.com/razorwill-cmd/blackbox --locked blackbox-cli
@@ -45,7 +45,7 @@ Upstream flags take an HTTP(S) root. The defaults are `https://api.openai.com`, 
 
 For generation requests, Blackbox inspects the submitted body before contacting the provider. It commits one `pre_tool_call` checkpoint per tool-enabled turn, even when the model ultimately replies with text. Calls in the same turn share that checkpoint. The checkpoint, request, and response events reference the same manifest. Blackbox also takes a checkpoint when an inference payload cannot be inspected. A checkpoint failure stops dispatch. Checkpoint time is part of request startup.
 
-Once the upstream responds, each body chunk goes straight to the HTTP client. A background task records a copy and spills captures over 1 MiB to an anonymous temporary file. At most two captures are parsed and saved at a time, so the recorder's peak memory does not grow with the number of open streams. Bodies over 32 MiB, the largest request the Anthropic API accepts, are forwarded in full but recorded as `{"omitted": ..., "bytes": n}`. An inference request that large cannot be checked for tools, so Blackbox takes a pre-tool checkpoint for it anyway. Interrupted streams carry `http.complete: false`. Token counts come from reported usage, so they may be absent. Set `stream_options.include_usage` on compatible OpenAI requests when you need streaming totals.
+Once the upstream responds, each body chunk goes straight to the HTTP client. A background task records a copy and spills captures over 1 MiB to an anonymous temporary file. Each stream may queue at most 16 MiB for the recorder; if recording falls that far behind, Blackbox stops copying that stream, keeps forwarding it, and records the body as `{"omitted": "recorder fell behind ...", "bytes": n}`. At most two captures are parsed and saved at a time, and a compressed body that decodes to more than 64 MiB is recorded only by its size. Memory therefore stays bounded per stream, but it still grows with the number of open streams. Inference requests are read whole before dispatch so their tools can be checked; requests over 64 MiB are refused with `413 Payload Too Large`, and at most four are read at once. Bodies over 32 MiB, the largest request the Anthropic API accepts, are forwarded in full but recorded as `{"omitted": ..., "bytes": n}`. An inference request that large cannot be checked for tools, so Blackbox takes a pre-tool checkpoint for it anyway. Interrupted streams carry `http.complete: false`. Token counts come from reported usage, so they may be absent. Set `stream_options.include_usage` on compatible OpenAI requests when you need streaming totals.
 
 Providers do not report cost, so the dashboard shows an estimate. For each Anthropic response, Blackbox reads the model and the usage block, then prices uncached input, cache reads, 5-minute and 1-hour cache writes, and output at the Anthropic API list price for that model, including fast mode and Claude Haiku 5.5's long-prompt rate. The table lives in `crates/blackbox-proxy/src/pricing.rs`, so update it when prices change. Bedrock and Vertex bill at their own rates. Models missing from the table and OpenAI-compatible upstreams stay unpriced, and llama.cpp responses count as $0. Recordings made before this release show no cost.
 
@@ -123,3 +123,9 @@ Recorder processes coordinate filesystem operations through a shared advisory lo
 cargo test --workspace
 cargo clippy --workspace -- -D warnings
 ```
+
+## License
+
+Blackbox is licensed under either the [Apache License, Version 2.0](LICENSE-APACHE) or the [MIT license](LICENSE-MIT), at your option.
+
+Unless you explicitly state otherwise, any contribution you intentionally submit for inclusion in Blackbox, as defined in the Apache-2.0 license, is dual licensed as above, without any additional terms or conditions.

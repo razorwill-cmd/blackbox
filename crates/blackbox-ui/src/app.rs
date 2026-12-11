@@ -158,16 +158,16 @@ fn Metrics(recorder: Recorder) -> impl IntoView {
                 (
                     reported(priced, dollars(micros)),
                     if priced == 0 {
-                        "No pricing reported".into()
+                        "No priced model in this session".into()
                     } else {
-                        format!("{priced} of {billable} inference responses priced")
+                        format!("From list prices · {priced} of {billable} responses priced")
                     },
                 ),
             ]
         })
     });
     view! {<section class="metrics" aria-label="Session metrics">
-        {["Total events","Checkpoints","Reported tokens","Reported cost"].into_iter().enumerate().map(|(i,label)|{
+        {["Total events","Checkpoints","Reported tokens","Estimated cost"].into_iter().enumerate().map(|(i,label)|{
             let icon=["events","checkpoint","tokens","cost"][i];
             view!{<article class="kpi"><div class="kpi-label">{label}<Icon name=icon/></div>
                 <strong>{move || metrics.with(|m|m[i].0.clone())}</strong><small>{move || metrics.with(|m|m[i].1.clone())}</small></article>}

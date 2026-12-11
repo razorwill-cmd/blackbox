@@ -132,8 +132,8 @@ fn badges(e: &Event) -> impl IntoView {
         let cost = usage
             .as_ref()
             .and_then(|u| u.cost_usd_micros)
-            .map(dollars)
-            .unwrap_or_else(|| "Cost unreported".into());
+            .map(|micros| format!("≈ {} est.", dollars(micros)))
+            .unwrap_or_else(|| "Cost unknown".into());
         Some(view! {<div class="badges"><span>{tokens}</span><span>{cost}</span></div>})
     } else {
         None

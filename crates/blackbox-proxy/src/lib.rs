@@ -2,6 +2,7 @@
 //! the active recording branch. Upstream URLs are API roots, without "/v1".
 mod api;
 mod capture;
+mod pricing;
 mod usage;
 mod ws;
 

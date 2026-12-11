@@ -37,9 +37,9 @@ struct Rewind {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct Diff {
-    /// Content hash of the baseline snapshot.
+    /// Content hash (or unique prefix of at least 4 characters) of the baseline snapshot.
     from_snapshot_id: String,
-    /// Content hash of the snapshot to compare against the baseline.
+    /// Content hash (or unique prefix) of the snapshot to compare against the baseline.
     to_snapshot_id: String,
 }
 

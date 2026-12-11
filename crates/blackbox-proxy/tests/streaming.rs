@@ -151,7 +151,8 @@ async fn gated_stream(
             usage: Some(TokenUsage {
                 input_tokens: expected.0,
                 output_tokens: expected.1,
-                cost_usd_micros: None
+                // Local llama.cpp has no API bill; mocks name no priced model.
+                cost_usd_micros: (provider == "llama").then_some(0),
             }),
         }
     );

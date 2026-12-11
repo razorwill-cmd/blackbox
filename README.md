@@ -47,6 +47,8 @@ For generation requests, Blackbox inspects the submitted body before contacting 
 
 Once the upstream responds, each body chunk goes straight to the HTTP client. A background task records a copy and spills captures over 1 MiB to an anonymous temporary file. At most two captures are parsed and saved at a time, so the recorder's peak memory does not grow with the number of open streams. Bodies over 32 MiB, the largest request the Anthropic API accepts, are forwarded in full but recorded as `{"omitted": ..., "bytes": n}`. An inference request that large cannot be checked for tools, so Blackbox takes a pre-tool checkpoint for it anyway. Interrupted streams carry `http.complete: false`. Token counts come from reported usage, so they may be absent. Set `stream_options.include_usage` on compatible OpenAI requests when you need streaming totals.
 
+Providers do not report cost, so the dashboard shows an estimate. For each Anthropic response, Blackbox reads the model and the usage block, then prices uncached input, cache reads, 5-minute and 1-hour cache writes, and output at the Anthropic API list price for that model, including fast mode and Claude Haiku 5.5's long-prompt rate. The table lives in `crates/blackbox-proxy/src/pricing.rs`, so update it when prices change. Bedrock and Vertex bill at their own rates. Models missing from the table and OpenAI-compatible upstreams stay unpriced, and llama.cpp responses count as $0. Recordings made before this release show no cost.
+
 ### History API
 
 | Method | Path | Result |

@@ -2,17 +2,30 @@ use blackbox_core::TokenUsage;
 use serde_json::Value;
 
 use crate::Provider;
+use crate::pricing::{self, Tokens};
 
 #[derive(Default)]
 struct Counts {
+    provider: Option<Provider>,
     input: Option<u64>,
     output: Option<u64>,
     cache_read: u64,
     cache_creation: u64,
+    cache_creation_1h: u64,
+    model: Option<String>,
+    fast: bool,
 }
 
 impl Counts {
     fn observe(&mut self, provider: Provider, event: &Value) {
+        self.provider = Some(provider);
+        if let Some(model) = event
+            .get("model")
+            .or_else(|| event.pointer("/message/model"))
+            .and_then(Value::as_str)
+        {
+            self.model = Some(model.to_owned());
+        }
         let usage = match provider {
             Provider::Llama => {
                 self.input = event
@@ -48,17 +61,49 @@ impl Counts {
             self.cache_creation =
                 count("cache_creation_input_tokens").unwrap_or(self.cache_creation);
             self.cache_read = count("cache_read_input_tokens").unwrap_or(self.cache_read);
+            if let Some(split) = usage.get("cache_creation") {
+                self.cache_creation_1h = split
+                    .get("ephemeral_1h_input_tokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(self.cache_creation_1h);
+            }
+            if let Some(speed) = usage.get("speed").and_then(Value::as_str) {
+                self.fast = speed == "fast";
+            }
+        }
+    }
+
+    fn cost(&self, input: u64, output: u64) -> Option<u64> {
+        match self.provider? {
+            // Local inference has no API bill.
+            Provider::Llama => Some(0),
+            // OpenAI-compatible upstreams have no price table here.
+            Provider::OpenAi => None,
+            Provider::Anthropic => {
+                let write_1h = self.cache_creation_1h.min(self.cache_creation);
+                pricing::estimate(
+                    self.model.as_deref()?,
+                    self.fast,
+                    &Tokens {
+                        uncached_input: input,
+                        cache_read: self.cache_read,
+                        cache_write_5m: self.cache_creation - write_1h,
+                        cache_write_1h: write_1h,
+                        output,
+                    },
+                )
+            }
         }
     }
 
     fn finish(self) -> Option<TokenUsage> {
+        let (input, output) = (self.input?, self.output?);
         Some(TokenUsage {
-            input_tokens: self
-                .input?
+            input_tokens: input
                 .checked_add(self.cache_read)?
                 .checked_add(self.cache_creation)?,
-            output_tokens: self.output?,
-            cost_usd_micros: None,
+            output_tokens: output,
+            cost_usd_micros: self.cost(input, output),
         })
     }
 }
@@ -109,6 +154,50 @@ mod tests {
                 output_tokens: 8,
                 cost_usd_micros: None,
             })
+        );
+    }
+
+    #[test]
+    fn anthropic_stream_is_priced_from_model_and_cache_breakdown() {
+        let text = concat!(
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"model\":\"claude-opus-5-5\",",
+            "\"usage\":{\"input_tokens\":1000,\"cache_read_input_tokens\":100000,",
+            "\"cache_creation_input_tokens\":3000,\"cache_creation\":{\"ephemeral_5m_input_tokens\":2000,",
+            "\"ephemeral_1h_input_tokens\":1000},\"output_tokens\":1}}}\n\n",
+            "event: message_delta\n",
+            "data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":500}}\n\n",
+        );
+        // 1000*$4 + 100000*$0.20 + 2000*$5 + 1000*$8 + 500*$20, per million.
+        assert_eq!(
+            from_sse(Provider::Anthropic, text),
+            Some(TokenUsage {
+                input_tokens: 104_000,
+                output_tokens: 500,
+                cost_usd_micros: Some(52_000),
+            })
+        );
+    }
+
+    #[test]
+    fn unknown_models_stay_unpriced_and_local_models_are_free() {
+        let body = serde_json::json!({"model":"claude-3-opus","usage":{"input_tokens":5,"output_tokens":2}});
+        assert_eq!(
+            from_json(Provider::Anthropic, &body)
+                .unwrap()
+                .cost_usd_micros,
+            None
+        );
+        let body =
+            serde_json::json!({"model":"gpt-5","usage":{"prompt_tokens":5,"completion_tokens":2}});
+        assert_eq!(
+            from_json(Provider::OpenAi, &body).unwrap().cost_usd_micros,
+            None
+        );
+        let body = serde_json::json!({"tokens_evaluated":5,"tokens_predicted":2});
+        assert_eq!(
+            from_json(Provider::Llama, &body).unwrap().cost_usd_micros,
+            Some(0)
         );
     }
 

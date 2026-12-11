@@ -1,4 +1,5 @@
 mod assets;
+mod config;
 
 use std::path::PathBuf;
 
@@ -23,27 +24,41 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     /// Start the loopback recording proxy and history API.
+    ///
+    /// Settings come from these flags, then `.blackbox/config.toml`, then the
+    /// built-in defaults. `blackbox config` shows the result.
     Start {
-        #[arg(long, default_value_t = 8787)]
-        port: u16,
+        /// Loopback port [default: 8787]
+        #[arg(long)]
+        port: Option<u16>,
         #[arg(long, default_value = ".")]
         project: PathBuf,
-        #[arg(long, default_value = "https://api.openai.com")]
-        openai_upstream: String,
-        #[arg(long, default_value = "https://api.anthropic.com")]
-        anthropic_upstream: String,
-        #[arg(long, default_value = "http://127.0.0.1:8080")]
-        llama_upstream: String,
+        /// [default: https://api.openai.com]
+        #[arg(long, value_name = "URL")]
+        openai_upstream: Option<String>,
+        /// [default: https://api.anthropic.com]
+        #[arg(long, value_name = "URL")]
+        anthropic_upstream: Option<String>,
+        /// [default: http://127.0.0.1:8080]
+        #[arg(long, value_name = "URL")]
+        llama_upstream: Option<String>,
         /// Memory the recorder may hold for bodies across all exchanges, in MiB
         /// (minimum 128). Past it, recordings are replaced by placeholders and
-        /// inference uploads get 503; traffic is never slowed.
-        #[arg(long, value_name = "MIB", default_value_t = 512,
-              value_parser = clap::value_parser!(u64).range(128..=1 << 20))]
-        memory_budget: u64,
+        /// inference uploads get 503; traffic is never slowed [default: 512]
+        #[arg(long, value_name = "MIB")]
+        memory_budget: Option<u64>,
         /// Store request and response bodies exactly as sent. By default,
         /// known credential formats are replaced with [REDACTED] before storage.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "redact")]
         no_redact: bool,
+        /// Mask credentials even if the config file turns masking off.
+        #[arg(long)]
+        redact: bool,
+    },
+    /// Print the settings `blackbox start` would use, as a config file.
+    Config {
+        #[arg(long, default_value = ".")]
+        project: PathBuf,
     },
     /// Serve the project's checkpoints over MCP on stdin and stdout.
     Mcp {
@@ -84,6 +99,10 @@ async fn main() -> Result<()> {
         .with_ansi(false)
         .init();
     match Cli::parse().command {
+        Command::Config { project } => {
+            let settings = config::resolve(config::load(&project)?, config::Flags::default())?;
+            print!("{}", config::render(&settings)?);
+        }
         Command::Start {
             port,
             project,
@@ -92,17 +111,29 @@ async fn main() -> Result<()> {
             llama_upstream,
             memory_budget,
             no_redact,
+            redact,
         } => {
+            let flags = config::Flags {
+                port,
+                memory_budget_mib: memory_budget,
+                redact: (redact || no_redact).then_some(redact),
+                openai: openai_upstream,
+                anthropic: anthropic_upstream,
+                llama: llama_upstream,
+            };
+            let settings = config::resolve(config::load(&project)?, flags)?;
+            let port = settings.port;
             let proxy = blackbox_proxy::RecordingProxy::new(blackbox_proxy::Upstreams {
-                openai: &openai_upstream,
-                anthropic: &anthropic_upstream,
-                llama: &llama_upstream,
+                openai: &settings.upstreams.openai,
+                anthropic: &settings.upstreams.anthropic,
+                llama: &settings.upstreams.llama,
             })?
-            .with_memory_budget(memory_budget << 20);
-            let proxy = if no_redact {
-                proxy.without_redaction()
-            } else {
+            .with_memory_budget(settings.memory_budget_mib << 20);
+            let proxy = if settings.redact {
                 proxy
+            } else {
+                tracing::warn!("credential masking is off; bodies are stored exactly as sent");
+                proxy.without_redaction()
             };
             let listener =
                 tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await?;

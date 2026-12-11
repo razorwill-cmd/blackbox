@@ -43,6 +43,23 @@ Each start creates a recording session and main branch. Point your agent at the 
 
 Upstream flags take an HTTP(S) root. The defaults are `https://api.openai.com`, `https://api.anthropic.com`, and `http://127.0.0.1:8080`. The last route also forwards native llama.cpp paths such as `/llama/completion`.
 
+### Configuration file
+
+Instead of repeating flags, put the project's `blackbox start` settings in `.blackbox/config.toml`. Every key is optional:
+
+```toml
+port = 8787
+memory_budget_mib = 512
+redact = true
+
+[upstreams]
+openai = "https://api.openai.com"
+anthropic = "https://api.anthropic.com"
+llama = "http://127.0.0.1:8080"
+```
+
+Flags override the file, and the file overrides the built-in defaults. `--redact` turns masking back on when the file sets `redact = false`. Run `blackbox config --project .` to print the settings `start` would use, in the same format. An unknown key, a wrong type, a budget below 128 MiB or a file that is not a regular file stops `start` with an error naming the file. The file is read once at start, and because it is inside `.blackbox`, snapshots never capture it and rewinds never change it.
+
 For generation requests, Blackbox inspects the submitted body before contacting the provider. It commits one `pre_tool_call` checkpoint per tool-enabled turn, even when the model ultimately replies with text. Calls in the same turn share that checkpoint. The checkpoint, request, and response events reference the same manifest. Blackbox also takes a checkpoint when an inference payload cannot be inspected. A checkpoint failure stops dispatch. Checkpoint time is part of request startup.
 
 Once the upstream responds, each body chunk goes straight to the HTTP client. A background task records a copy and spills captures over 1 MiB to an anonymous temporary file. Each stream may queue at most 16 MiB for the recorder; if recording falls that far behind, Blackbox stops copying that stream, keeps forwarding it, and records the body as `{"omitted": "recorder fell behind ...", "bytes": n}`. At most two captures are parsed and saved at a time, and a compressed body that decodes to more than 64 MiB is recorded only by its size. Inference requests are read whole before dispatch so their tools can be checked; requests over 64 MiB are refused with `413 Payload Too Large`. Bodies over 32 MiB, the largest request the Anthropic API accepts, are forwarded in full but recorded as `{"omitted": ..., "bytes": n}`. Blackbox only skips the pre-tool checkpoint when it has decoded an inference request and parsed it as JSON without tools. Anything it cannot check, such as an oversized, malformed, empty, unknown-encoding or over-limit compressed request, gets a checkpoint before it is sent. Interrupted streams carry `http.complete: false`. Token counts come from reported usage, so they may be absent. Set `stream_options.include_usage` on compatible OpenAI requests when you need streaming totals.

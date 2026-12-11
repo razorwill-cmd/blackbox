@@ -327,9 +327,11 @@ dependencies = [
  "blackbox-store",
  "clap",
  "rust-embed",
+ "serde",
  "serde_json",
  "tempfile",
  "tokio",
+ "toml",
  "tracing",
  "tracing-subscriber",
 ]

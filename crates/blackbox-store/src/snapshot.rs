@@ -78,6 +78,70 @@ pub async fn snapshot_workspace(root: impl AsRef<Path>) -> Result<SnapshotManife
     Store::open(root).await?.snapshot_workspace().await
 }
 
+/// What a garbage collection removed, or would remove in a dry run.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GcReport {
+    pub captures_removed: u64,
+    pub snapshots_removed: u64,
+    pub objects_removed: u64,
+    pub bytes_freed: u64,
+}
+
+impl Store {
+    /// Delete stored blobs that no recorded snapshot uses, plus partial blobs left by
+    /// interrupted captures. With `captures_before_ms`, first forget captures (including
+    /// pre_rewind_safety snapshots) recorded before that time which no timeline event
+    /// references. Snapshots used by events are always kept. Holds the project lock, so
+    /// no capture or restore runs concurrently.
+    pub async fn collect_garbage(
+        &self,
+        captures_before_ms: Option<i64>,
+        dry_run: bool,
+    ) -> Result<GcReport> {
+        let ws = Workspace::open(self.project_root()).await?;
+        let (captures_removed, snapshots_removed, reachable) =
+            self.prune_snapshots(captures_before_ms, dry_run).await?;
+        let (objects_removed, bytes_freed) =
+            tokio::task::spawn_blocking(move || sweep(&ws, &reachable, dry_run)).await??;
+        Ok(GcReport {
+            captures_removed,
+            snapshots_removed,
+            objects_removed,
+            bytes_freed,
+        })
+    }
+}
+
+fn sweep(
+    ws: &Workspace,
+    reachable: &std::collections::HashSet<String>,
+    dry_run: bool,
+) -> Result<(u64, u64)> {
+    let (mut count, mut bytes) = (0, 0);
+    for entry in fs::read_dir(&ws.objects)? {
+        let entry = entry?;
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        let blob = name.len() == 64 && name.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+        // Leave unrecognized files alone. Temporary blobs are only written under the lock.
+        let garbage = if blob {
+            !reachable.contains(&name)
+        } else {
+            name.starts_with(".tmp")
+        };
+        let meta = entry.metadata()?;
+        if garbage && meta.is_file() {
+            count += 1;
+            bytes += meta.len();
+            if !dry_run {
+                fs::remove_file(entry.path())?;
+            }
+        }
+    }
+    Ok((count, bytes))
+}
+
 impl Store {
     pub async fn snapshot_workspace(&self) -> Result<SnapshotManifest> {
         let (_lock, manifest) = capture_locked(self.project_root()).await?;

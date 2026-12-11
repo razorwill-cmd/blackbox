@@ -453,6 +453,76 @@ impl Store {
             .await?)
     }
 
+    /// Forget captures recorded before `cutoff_ms` that no timeline event uses, then
+    /// drop manifests nothing references. Returns the removal counts and every blob
+    /// hash the remaining manifests need. A dry run rolls the deletions back.
+    pub(crate) async fn prune_snapshots(
+        &self,
+        cutoff_ms: Option<i64>,
+        dry_run: bool,
+    ) -> Result<(u64, u64, std::collections::HashSet<String>)> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let captures = match cutoff_ms {
+            Some(cutoff) => sqlx::query(
+                "DELETE FROM snapshot_history WHERE created_at_ms < ? AND snapshot_id NOT IN
+                   (SELECT snapshot_id FROM events WHERE snapshot_id IS NOT NULL)",
+            )
+            .bind(cutoff)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected(),
+            None => 0,
+        };
+        let snapshots = sqlx::query(
+            "DELETE FROM snapshots WHERE
+               id NOT IN (SELECT snapshot_id FROM events WHERE snapshot_id IS NOT NULL) AND
+               id NOT IN (SELECT snapshot_id FROM snapshot_history)",
+        )
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        let manifests: Vec<Json<SnapshotManifest>> =
+            sqlx::query_scalar("SELECT manifest FROM snapshots")
+                .fetch_all(&mut *tx)
+                .await?;
+        let reachable = manifests
+            .into_iter()
+            .flat_map(|Json(m)| m.entries.into_values())
+            .filter_map(|entry| match entry {
+                blackbox_core::SnapshotEntry::File { hash, .. } => Some(hash),
+                _ => None,
+            })
+            .collect();
+        if dry_run {
+            tx.rollback().await?;
+        } else {
+            tx.commit().await?;
+        }
+        Ok((captures, snapshots, reachable))
+    }
+
+    /// Resolve a full snapshot hash or a unique prefix of at least 4 hex characters.
+    pub async fn resolve_snapshot(&self, id: &str) -> Result<String> {
+        let prefix = id.trim().to_ascii_lowercase();
+        if !(4..=64).contains(&prefix.len()) || !prefix.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(Error::Invalid(format!(
+                "snapshot ID must be 4 to 64 hex characters: {id:?}"
+            )));
+        }
+        // Hashes are lowercase hex, so every match sorts below the prefix followed by 'g'.
+        let ids: Vec<String> = sqlx::query_scalar(
+            "SELECT id FROM snapshots WHERE id >= ?1 AND id < ?1 || 'g' ORDER BY id LIMIT 2",
+        )
+        .bind(&prefix)
+        .fetch_all(&self.pool)
+        .await?;
+        match <[String; 1]>::try_from(ids) {
+            Ok([id]) => Ok(id),
+            Err(ids) if ids.is_empty() => Err(Error::UnknownSnapshot(prefix)),
+            Err(_) => Err(Error::AmbiguousSnapshot(prefix)),
+        }
+    }
+
     pub async fn load_snapshot(&self, id: &str) -> Result<SnapshotManifest> {
         let Json(manifest) = sqlx::query_scalar("SELECT manifest FROM snapshots WHERE id = ?")
             .bind(id)

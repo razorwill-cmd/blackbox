@@ -53,23 +53,51 @@ where
     (forward, Capture { frames, expected })
 }
 
+/// Bodies above this size are forwarded in full but recorded as a size placeholder.
+/// It matches the largest request the Anthropic API accepts.
+pub(crate) const RECORD_LIMIT: u64 = 32 * 1024 * 1024;
+
+pub(crate) fn omitted(bytes: u64) -> Value {
+    json!({"omitted": "body exceeds the 32 MiB recording limit", "bytes": bytes})
+}
+
+/// A fully received recording copy, spilled to disk past 1 MiB.
+pub(crate) struct Collected {
+    spool: Option<File>,
+    pending: Vec<u8>,
+    total: u64,
+    end: bool,
+    failed: bool,
+    expected: Option<u64>,
+}
+
 impl Capture {
-    pub(crate) async fn finish(
-        mut self,
-        mut http: HttpMetadata,
-        provider: Option<Provider>,
-    ) -> Result<(Value, Option<TokenUsage>, HttpMetadata), Error> {
-        let mut pending = Vec::new();
-        let mut spool: Option<File> = None;
-        let mut end = false;
-        let mut failed = false;
+    /// Drain the copy as it arrives. This never waits for a recording permit, so
+    /// queued frames stay small however many exchanges are finishing.
+    pub(crate) async fn collect(mut self) -> Result<Collected, Error> {
+        let mut out = Collected {
+            spool: None,
+            pending: Vec::new(),
+            total: 0,
+            end: false,
+            failed: false,
+            expected: self.expected,
+        };
         while let Some(frame) = self.frames.recv().await {
             match frame {
                 Frame::Data(chunk) => {
-                    pending.extend_from_slice(&chunk);
-                    if pending.len() >= 1024 * 1024 {
-                        let batch = std::mem::take(&mut pending);
-                        spool = Some(
+                    out.total += chunk.len() as u64;
+                    if out.total > RECORD_LIMIT {
+                        // Past the limit only the size is recorded. Release the copy.
+                        out.pending = Vec::new();
+                        out.spool = None;
+                        continue;
+                    }
+                    out.pending.extend_from_slice(&chunk);
+                    if out.pending.len() >= 1024 * 1024 {
+                        let batch = std::mem::take(&mut out.pending);
+                        let spool = out.spool.take();
+                        out.spool = Some(
                             tokio::task::spawn_blocking(move || {
                                 let mut file = match spool {
                                     Some(file) => file,
@@ -83,28 +111,52 @@ impl Capture {
                     }
                 }
                 Frame::End => {
-                    end = true;
+                    out.end = true;
                     break;
                 }
                 Frame::Failed => {
-                    failed = true;
+                    out.failed = true;
                     break;
                 }
             }
         }
-        // Hyper may stop polling after Content-Length bytes, without an EOF poll.
+        Ok(out)
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn finish(
+        self,
+        http: HttpMetadata,
+        provider: Option<Provider>,
+    ) -> Result<(Value, Option<TokenUsage>, HttpMetadata), Error> {
+        self.collect().await?.record(http, provider).await
+    }
+}
+
+impl Collected {
+    /// Load, decode, and parse the copy. This holds the whole body in memory
+    /// several times over, so callers limit how many run at once.
+    pub(crate) async fn record(
+        self,
+        mut http: HttpMetadata,
+        provider: Option<Provider>,
+    ) -> Result<(Value, Option<TokenUsage>, HttpMetadata), Error> {
         tokio::task::spawn_blocking(move || {
-            let bytes = match spool {
-                None => pending,
+            // Hyper may stop polling after Content-Length bytes, without an EOF poll.
+            http.complete = !self.failed && self.expected.map_or(self.end, |len| len == self.total);
+            if self.total > RECORD_LIMIT {
+                return Ok((omitted(self.total), None, http));
+            }
+            let bytes = match self.spool {
+                None => self.pending,
                 Some(mut file) => {
                     file.rewind()?;
-                    let mut bytes = Vec::new();
+                    let mut bytes = Vec::with_capacity(self.total as usize);
                     file.read_to_end(&mut bytes)?;
-                    bytes.extend(pending);
+                    bytes.extend(self.pending);
                     bytes
                 }
             };
-            http.complete = !failed && self.expected.map_or(end, |len| len == bytes.len() as u64);
             let (body, usage) = inspect(bytes, &http, provider);
             Ok((body, usage, http))
         })

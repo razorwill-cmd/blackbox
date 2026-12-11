@@ -8,7 +8,7 @@ use std::{
 };
 
 pub use db::{Store, StoreChange};
-pub use snapshot::{diff_manifests, restore_workspace, snapshot_workspace};
+pub use snapshot::{GcReport, diff_manifests, restore_workspace, snapshot_workspace};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -24,6 +24,10 @@ pub enum Error {
     Walk(#[from] ignore::Error),
     #[error("event {event_id} in session {session_id} has no snapshot")]
     NoSnapshot { session_id: i64, event_id: i64 },
+    #[error("no recorded snapshot matches {0:?}")]
+    UnknownSnapshot(String),
+    #[error("snapshot prefix {0:?} matches more than one snapshot; add more characters")]
+    AmbiguousSnapshot(String),
     #[error("invalid snapshot or workspace: {0}")]
     Invalid(String),
     #[error(transparent)]
@@ -32,7 +36,10 @@ pub enum Error {
 
 impl Error {
     pub fn is_not_found(&self) -> bool {
-        matches!(self, Self::Database(sqlx::Error::RowNotFound))
+        matches!(
+            self,
+            Self::Database(sqlx::Error::RowNotFound) | Self::UnknownSnapshot(_)
+        )
     }
 }
 

@@ -4,7 +4,7 @@ use std::{
 };
 
 use blackbox_core::{ChangeKind, EventKind, PRE_REWIND_SAFETY};
-use blackbox_store::{Result, Store, restore_workspace, snapshot_workspace};
+use blackbox_store::{Error, Result, Store, restore_workspace, snapshot_workspace};
 use serde_json::json;
 use sqlx::{Connection, SqliteConnection, sqlite::SqliteConnectOptions};
 use tempfile::tempdir;
@@ -256,5 +256,113 @@ async fn concurrent_rewinds_form_a_serial_recovery_chain() -> Result<()> {
     a.restore_workspace(&a.load_snapshot(&original.snapshot_id).await?, None)
         .await?;
     assert_eq!(fs::read(file)?, b"unrecorded");
+    Ok(())
+}
+
+#[tokio::test]
+async fn snapshot_prefixes_resolve_only_when_unique() -> Result<()> {
+    let tmp = tempdir()?;
+    let db = Store::open(tmp.path()).await?;
+    let mut raw = connection(tmp.path()).await?;
+    let (a, b) = (
+        format!("abcd1{}", "0".repeat(59)),
+        format!("abcd2{}", "0".repeat(59)),
+    );
+    for id in [&a, &b] {
+        sqlx::query("INSERT INTO snapshots(id, manifest) VALUES (?, '{\"entries\":{}}')")
+            .bind(id)
+            .execute(&mut raw)
+            .await?;
+    }
+    assert_eq!(db.resolve_snapshot(&a).await?, a);
+    assert_eq!(db.resolve_snapshot("ABCD1").await?, a);
+    assert_eq!(db.resolve_snapshot(" abcd2 ").await?, b);
+    assert!(matches!(
+        db.resolve_snapshot("abcd").await,
+        Err(Error::AmbiguousSnapshot(_))
+    ));
+    assert!(
+        db.resolve_snapshot("abce")
+            .await
+            .unwrap_err()
+            .is_not_found()
+    );
+    for invalid in ["abc", "abcd%", "", &"a".repeat(65)] {
+        assert!(matches!(
+            db.resolve_snapshot(invalid).await,
+            Err(Error::Invalid(_))
+        ));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn gc_sweeps_orphans_and_prunes_only_unreferenced_old_captures() -> Result<()> {
+    let tmp = tempdir()?;
+    let root = tmp.path();
+    let objects = root.join(".blackbox/objects");
+    let blob = |bytes: &[u8]| objects.join(blake3::hash(bytes).to_hex().as_str());
+    let db = Store::open(root).await?;
+    let (session, branch) = db.create_session("gc").await?;
+
+    fs::write(root.join("file"), "on the timeline")?;
+    let (kept, _) = db.checkpoint(session.id, branch.id, "checkpoint").await?;
+    fs::write(root.join("file"), "loose capture")?;
+    db.snapshot_workspace().await?;
+    fs::write(root.join("file"), "unrecorded")?;
+    let safety = db
+        .restore_workspace(&db.load_snapshot(&kept.snapshot_id).await?, None)
+        .await?;
+
+    // An orphaned blob, a partial blob from a crashed capture, and an unrelated file.
+    fs::write(objects.join("f".repeat(64)), "orphan")?;
+    fs::write(objects.join(".tmpcrash"), "partial")?;
+    fs::write(objects.join("NOTES"), "not ours")?;
+
+    // Default: only unreferenced files go; every capture stays restorable.
+    let swept = db.collect_garbage(None, false).await?;
+    assert_eq!(
+        (
+            swept.captures_removed,
+            swept.snapshots_removed,
+            swept.objects_removed
+        ),
+        (0, 0, 2)
+    );
+    assert_eq!(swept.bytes_freed, 13);
+    assert!(objects.join("NOTES").exists());
+    for bytes in [&b"on the timeline"[..], b"loose capture", b"unrecorded"] {
+        assert!(blob(bytes).exists());
+    }
+
+    // A dry run reports the prune without changing anything.
+    let preview = db.collect_garbage(Some(i64::MAX), true).await?;
+    assert_eq!(
+        (
+            preview.captures_removed,
+            preview.snapshots_removed,
+            preview.objects_removed
+        ),
+        (2, 2, 2)
+    );
+    assert_eq!(db.snapshot_history().await?.len(), 3);
+    assert!(blob(b"loose capture").exists());
+
+    // Pruning forgets the loose capture and the safety snapshot, never the timeline checkpoint.
+    let pruned = db.collect_garbage(Some(i64::MAX), false).await?;
+    assert_eq!(pruned, preview);
+    let history = db.snapshot_history().await?;
+    assert!(history.iter().all(|r| r.snapshot_id == kept.snapshot_id));
+    assert!(
+        db.resolve_snapshot(&safety.snapshot_id)
+            .await
+            .unwrap_err()
+            .is_not_found()
+    );
+    assert!(!blob(b"loose capture").exists() && !blob(b"unrecorded").exists());
+    fs::write(root.join("file"), "changed again")?;
+    db.restore_workspace(&db.load_snapshot(&kept.snapshot_id).await?, None)
+        .await?;
+    assert_eq!(fs::read(root.join("file"))?, b"on the timeline");
     Ok(())
 }

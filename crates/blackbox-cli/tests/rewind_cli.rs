@@ -68,8 +68,8 @@ async fn cli_rewind_saves_unrecorded_edits_that_restore_brings_back() {
     assert!(restored.contains(&safety_id));
     assert_eq!(tree(root), unrecorded);
 
-    // ...and saves the rewound state too, so the undo can itself be undone.
-    restored_and_safety(blackbox(root, &["restore", &undo_id]));
+    // ...and saves the rewound state too, so the undo can be undone by its dashboard-length prefix.
+    restored_and_safety(blackbox(root, &["restore", &undo_id[..12]]));
     assert_eq!(tree(root), checkpoint);
 }
 
@@ -137,4 +137,52 @@ async fn cli_rewind_and_restore_failures_leave_files_and_history_untouched() {
         assert!(!empty.status.success());
         assert!(!elsewhere.path().join(".blackbox").exists());
     }
+}
+
+#[tokio::test]
+async fn cli_gc_previews_then_prunes_without_breaking_rewind() {
+    let project = tempdir().unwrap();
+    let root = project.path();
+    fs::write(root.join("keep.txt"), "checkpointed\n").unwrap();
+    let store = Store::open(root).await.unwrap();
+    let (session, branch) = store.create_session("cli gc").await.unwrap();
+    let (_, event) = store
+        .checkpoint(session.id, branch.id, "checkpoint")
+        .await
+        .unwrap();
+    fs::write(root.join("keep.txt"), "loose capture\n").unwrap();
+    store.snapshot_workspace().await.unwrap();
+
+    let gc = |args: &[&str]| {
+        let output = blackbox(root, &[&["gc"], args].concat());
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
+    assert_eq!(
+        gc(&[]),
+        "Removed 0 captures, 0 snapshots, and 0 stored objects (0 bytes).\n"
+    );
+    let preview = gc(&["--prune-older-than", "0", "--dry-run"]);
+    assert!(
+        preview.starts_with("Would remove 1 captures, 1 snapshots, and 1 stored objects"),
+        "{preview}"
+    );
+    assert_eq!(store.snapshot_history().await.unwrap().len(), 2);
+    assert!(gc(&["--prune-older-than", "0"]).starts_with("Removed 1 captures"));
+    assert_eq!(store.snapshot_history().await.unwrap().len(), 1);
+
+    let rewind = blackbox(
+        root,
+        &["rewind", &session.id.to_string(), &event.id.to_string()],
+    );
+    assert!(
+        rewind.status.success(),
+        "{}",
+        String::from_utf8_lossy(&rewind.stderr)
+    );
+    assert_eq!(fs::read(root.join("keep.txt")).unwrap(), b"checkpointed\n");
 }

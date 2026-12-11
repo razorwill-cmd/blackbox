@@ -47,7 +47,19 @@ enum Command {
         #[arg(long, default_value = ".")]
         project: PathBuf,
     },
-    /// Restore a snapshot by hash, such as the safety hash printed by rewind.
+    /// Delete stored file contents that no snapshot uses anymore.
+    Gc {
+        /// Also forget captures older than this many days that no timeline event uses,
+        /// including pre-rewind safety snapshots. Timeline checkpoints are always kept.
+        #[arg(long, value_name = "DAYS")]
+        prune_older_than: Option<u32>,
+        /// Report what would be removed without deleting anything.
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long, default_value = ".")]
+        project: PathBuf,
+    },
+    /// Restore a snapshot by hash or unique prefix, such as the safety hash printed by rewind.
     Restore {
         snapshot_id: String,
         #[arg(long, default_value = ".")]
@@ -105,6 +117,34 @@ async fn main() -> Result<()> {
             println!("Restored snapshot {snapshot_id} for session {session_id}, event {event_id}.");
             println!("pre_rewind_safety {}", safety.snapshot_id);
         }
+        Command::Gc {
+            prune_older_than,
+            dry_run,
+            project,
+        } => {
+            let store = blackbox_store::Store::open_existing(&project)
+                .await
+                .with_context(|| format!("opening the recording in {}", project.display()))?;
+            let cutoff = match prune_older_than {
+                Some(days) => {
+                    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
+                    Some(now.as_millis() as i64 - i64::from(days) * 86_400_000)
+                }
+                None => None,
+            };
+            let report = store
+                .collect_garbage(cutoff, dry_run)
+                .await
+                .context("collecting unused snapshot data")?;
+            let verb = if dry_run { "Would remove" } else { "Removed" };
+            println!(
+                "{verb} {} captures, {} snapshots, and {} stored objects ({} bytes).",
+                report.captures_removed,
+                report.snapshots_removed,
+                report.objects_removed,
+                report.bytes_freed
+            );
+        }
         Command::Restore {
             snapshot_id,
             project,
@@ -112,15 +152,19 @@ async fn main() -> Result<()> {
             let store = blackbox_store::Store::open_existing(&project)
                 .await
                 .with_context(|| format!("opening the recording in {}", project.display()))?;
-            let manifest = match store.load_snapshot(&snapshot_id).await {
-                Err(e) if e.is_not_found() => {
+            let snapshot_id = match store.resolve_snapshot(&snapshot_id).await {
+                Err(blackbox_store::Error::UnknownSnapshot(_)) => {
                     anyhow::bail!(
                         "no snapshot {snapshot_id} is recorded in {}",
                         project.display()
                     )
                 }
-                result => result.with_context(|| format!("loading snapshot {snapshot_id}"))?,
+                result => result?,
             };
+            let manifest = store
+                .load_snapshot(&snapshot_id)
+                .await
+                .with_context(|| format!("loading snapshot {snapshot_id}"))?;
             let safety = store
                 .restore_workspace(&manifest, None)
                 .await

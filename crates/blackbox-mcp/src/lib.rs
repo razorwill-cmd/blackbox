@@ -28,7 +28,7 @@ struct Checkpoint {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct Rewind {
-    /// Content hash returned by checkpoint, rewind (safety_snapshot_id), or status.
+    /// Content hash, or a unique prefix of at least 4 characters, from checkpoint, rewind (safety_snapshot_id), or status.
     snapshot_id: String,
     /// Project-relative paths. A directory selects its subtree. Omit to restore the entire workspace.
     only_files: Option<Vec<PathBuf>>,
@@ -82,16 +82,20 @@ impl Blackbox {
         }
     }
 
-    async fn manifest(&self, id: &str) -> Result<SnapshotManifest, ToolError> {
-        self.store.load_snapshot(id).await.map_err(|e| {
-            if e.is_not_found() {
-                ToolError::Input(format!(
-                    "unknown snapshot '{id}'. Use blackbox_status to find recent snapshot IDs."
-                ))
-            } else {
-                e.into()
-            }
-        })
+    /// Resolve a full hash or unique prefix and load its manifest.
+    async fn manifest(&self, id: &str) -> Result<(String, SnapshotManifest), ToolError> {
+        let id = self.store.resolve_snapshot(id).await.map_err(|e| match e {
+            blackbox_store::Error::UnknownSnapshot(_) => ToolError::Input(format!(
+                "unknown snapshot '{id}'. Use blackbox_status to find recent snapshot IDs."
+            )),
+            blackbox_store::Error::Invalid(_) => ToolError::Input(format!(
+                "unknown snapshot '{id}': IDs are 4 to 64 hex characters. Use blackbox_status to find recent snapshot IDs."
+            )),
+            e @ blackbox_store::Error::AmbiguousSnapshot(_) => ToolError::Input(e.to_string()),
+            e => e.into(),
+        })?;
+        let manifest = self.store.load_snapshot(&id).await?;
+        Ok((id, manifest))
     }
 }
 
@@ -150,13 +154,13 @@ impl Blackbox {
         &self,
         Parameters(input): Parameters<Rewind>,
     ) -> Result<CallToolResult, ToolError> {
-        let manifest = self.manifest(&input.snapshot_id).await?;
+        let (snapshot_id, manifest) = self.manifest(&input.snapshot_id).await?;
         let safety = self
             .store
             .restore_workspace(&manifest, input.only_files.as_deref())
             .await?;
         Ok(CallToolResult::structured(json!({
-            "snapshot_id": input.snapshot_id,
+            "snapshot_id": snapshot_id,
             "only_files": input.only_files,
             "safety_snapshot_id": safety.snapshot_id,
         })))
@@ -170,12 +174,12 @@ impl Blackbox {
         &self,
         Parameters(input): Parameters<Diff>,
     ) -> Result<CallToolResult, ToolError> {
-        let from = self.manifest(&input.from_snapshot_id).await?;
-        let to = self.manifest(&input.to_snapshot_id).await?;
+        let (from_id, from) = self.manifest(&input.from_snapshot_id).await?;
+        let (to_id, to) = self.manifest(&input.to_snapshot_id).await?;
         let changes = self.store.diff_snapshots(&from, &to).await?;
         Ok(CallToolResult::structured(json!({
-            "from_snapshot_id": input.from_snapshot_id,
-            "to_snapshot_id": input.to_snapshot_id,
+            "from_snapshot_id": from_id,
+            "to_snapshot_id": to_id,
             "changes": changes,
         })))
     }

@@ -103,13 +103,16 @@ fn Metrics(recorder: Recorder) -> impl IntoView {
         recorder.events.with(|rows| {
             let (mut req, mut res, mut snap) = (0, 0, 0);
             let (mut input, mut output, mut micros) = (0_u64, 0_u64, 0_u64);
-            let (mut measured, mut priced) = (0, 0);
+            let (mut measured, mut priced, mut billable) = (0, 0, 0);
             for e in rows.values() {
                 match &e.kind {
                     EventKind::Request { .. } => req += 1,
                     EventKind::Snapshot => snap += 1,
                     EventKind::Response { usage, .. } => {
                         res += 1;
+                        if crate::comparison::expects_usage(e) {
+                            billable += 1;
+                        }
                         if let Some(u) = usage {
                             measured += 1;
                             input = input.saturating_add(u.input_tokens);
@@ -125,7 +128,7 @@ fn Metrics(recorder: Recorder) -> impl IntoView {
             let reported = |known, value: String| {
                 if known == 0 {
                     "—".to_string()
-                } else if known < res {
+                } else if known < billable {
                     format!("≥ {value}")
                 } else {
                     value
@@ -157,7 +160,7 @@ fn Metrics(recorder: Recorder) -> impl IntoView {
                     if priced == 0 {
                         "No pricing reported".into()
                     } else {
-                        format!("{priced} of {res} responses priced")
+                        format!("{priced} of {billable} inference responses priced")
                     },
                 ),
             ]

@@ -15,6 +15,16 @@ cargo build --release --locked
 
 Open [the dashboard](http://127.0.0.1:8787/) in a browser. Trunk generates the assets in `crates/blackbox-ui/dist/`; rebuilding the CLI embeds them with `rust-embed`. You can copy the binary to another directory and run it by itself.
 
+If `dist/` is missing, the CLI build script runs `trunk build --release --locked` itself, so a fresh checkout also builds with plain Cargo. Trunk and the `wasm32-unknown-unknown` target must be installed. Set `BLACKBOX_TRUNK` to use a Trunk binary that is not on `PATH`. To install from the repository (it is private, so Git needs access to it):
+
+```sh
+cargo install --git https://github.com/razorwill-cmd/blackbox --locked blackbox-cli
+```
+
+### Releases
+
+Pushing a tag such as `v0.1.0` runs the release workflow, which publishes a GitHub release with archives and SHA-256 checksums for Linux (x86_64, arm64), macOS (Apple Silicon, Intel), and Windows (x86_64). Running the workflow manually builds the same archives as workflow artifacts without publishing. The CI workflow runs formatting, Clippy (native and WASM), and the test suite on every push to `main` and every pull request.
+
 The four cards summarize the selected session. Use the event-type buttons or click a branch name to filter the timeline. Click a node or move the scrubber to inspect a historical event. **Follow latest** tracks incoming events. The inspector shows event metadata, JSON, and file changes. **Rewind workspace** asks you to confirm the selected event and displays the recovery snapshot ID once the restore completes.
 
 ## Run the recording proxy
@@ -35,7 +45,7 @@ Upstream flags take an HTTP(S) root. The defaults are `https://api.openai.com`, 
 
 For generation requests, Blackbox inspects the submitted body before contacting the provider. It commits one `pre_tool_call` checkpoint per tool-enabled turn, even when the model ultimately replies with text. Calls in the same turn share that checkpoint. The checkpoint, request, and response events reference the same manifest. Blackbox also takes a checkpoint when an inference payload cannot be inspected. A checkpoint failure stops dispatch. Checkpoint time is part of request startup.
 
-Once the upstream responds, each body chunk goes straight to the HTTP client. A background task records a copy and spills large captures to an anonymous temporary file. Final JSON encoding and persistence use memory proportional to the recorded exchange. Interrupted streams carry `http.complete: false`. Token counts come from reported usage, so they may be absent. Set `stream_options.include_usage` on compatible OpenAI requests when you need streaming totals.
+Once the upstream responds, each body chunk goes straight to the HTTP client. A background task records a copy and spills captures over 1 MiB to an anonymous temporary file. At most two captures are parsed and saved at a time, so the recorder's peak memory does not grow with the number of open streams. Bodies over 32 MiB, the largest request the Anthropic API accepts, are forwarded in full but recorded as `{"omitted": ..., "bytes": n}`. An inference request that large cannot be checked for tools, so Blackbox takes a pre-tool checkpoint for it anyway. Interrupted streams carry `http.complete: false`. Token counts come from reported usage, so they may be absent. Set `stream_options.include_usage` on compatible OpenAI requests when you need streaming totals.
 
 ### History API
 
@@ -66,7 +76,7 @@ Claude Code launches Blackbox when it connects. The local registration applies t
 | `blackbox_checkpoint` | Optional `label` | Snapshot hash, event ID, session ID, and branch ID |
 | `blackbox_diff` | `from_snapshot_id`, `to_snapshot_id` | File changes and unified text patches from the first snapshot to the second |
 | `blackbox_branch` | `name`, optional `from_event_id` | Creates and selects a recording branch at the specified event or the active branch tip |
-| `blackbox_rewind` | `snapshot_id`, optional `only_files` array of relative paths | Restores the selection and returns the full pre-rewind `safety_snapshot_id` |
+| `blackbox_rewind` | `snapshot_id` (a full hash or unique prefix of at least 4 characters), optional `only_files` array of relative paths | Restores the selection and returns the full pre-rewind `safety_snapshot_id` |
 | `blackbox_status` | None | Active recording cursor and the 20 most recent project captures, newest first |
 
 Each connection starts a recording session on its first checkpoint or branch operation. Branching changes where subsequent checkpoints are logged. Use rewind to change the files on disk. Snapshot hashes work across connections. To undo a rewind, pass its `safety_snapshot_id` to `blackbox_rewind` as the `snapshot_id`. Tool execution failures return explanatory text with `isError: true`, so the agent can correct its request on the same connection.
@@ -77,7 +87,19 @@ Run `blackbox rewind <session_id> <event_id>` from the recorded project, or pass
 
 On success, it prints the restored snapshot hash and the `pre_rewind_safety` hash for the workspace just before the rewind. To recover those edits, run `blackbox restore <safety_hash>`, or pass the hash as `snapshot_id` to the `blackbox_rewind` MCP tool in the same project.
 
-`blackbox restore <snapshot_id>` restores any recorded snapshot by its full hash and accepts the same `--project` option. It also saves the current workspace first and prints a new `pre_rewind_safety` hash, so an undo can itself be undone. An unknown hash leaves the files untouched.
+`blackbox restore <snapshot_id>` restores any recorded snapshot by its full hash or a unique prefix of at least 4 characters, such as the 12 characters the dashboard shows. It accepts the same `--project` option. An ambiguous prefix is rejected. It also saves the current workspace first and prints a new `pre_rewind_safety` hash, so an undo can itself be undone. An unknown hash leaves the files untouched.
+
+## Reclaim disk space
+
+```sh
+blackbox gc --dry-run
+blackbox gc
+blackbox gc --prune-older-than 30
+```
+
+Snapshots share file contents, but every recorded version stays in `.blackbox/objects/` until it is collected. Plain `gc` deletes stored objects that no snapshot uses, such as partial blobs left by an interrupted capture. It never makes a recorded snapshot unrestorable.
+
+`--prune-older-than <DAYS>` also forgets captures older than that which no timeline event references, including `pre_rewind_safety` snapshots, then deletes the contents only they used. Checkpoints on the timeline, including pre-tool checkpoints, are always kept. `--dry-run` reports the counts without deleting anything. Collection holds the project lock, so checkpoints and rewinds wait until it finishes.
 
 ## Storage and recovery
 

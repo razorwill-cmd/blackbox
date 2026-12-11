@@ -17,10 +17,12 @@ use axum::{
 };
 use blackbox_core::{Branch, EventKind, HttpMetadata};
 use blackbox_store::Store;
-use capture::{Capture, tee};
+use capture::{Capture, RECORD_LIMIT, tee};
 use futures_util::{StreamExt, pin_mut, stream};
 use reqwest::{Client, Url};
 use serde_json::Value;
+use std::sync::Arc;
+use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 
 #[derive(Clone, Copy, Debug)]
@@ -75,6 +77,7 @@ impl Provider {
 struct Proxy {
     client: Client,
     recordings: TaskTracker,
+    finalizing: Arc<Semaphore>,
     base: String,
     provider: Provider,
     store: Store,
@@ -92,7 +95,12 @@ pub struct RecordingProxy {
     client: Client,
     origins: [(Provider, Url); 3],
     recordings: TaskTracker,
+    finalizing: Arc<Semaphore>,
 }
+
+/// Captured bodies are parsed and persisted at most this many at a time, which
+/// bounds the recorder's peak memory independently of the number of streams.
+const FINALIZERS: usize = 2;
 
 impl RecordingProxy {
     pub fn new(upstreams: Upstreams<'_>) -> Result<Self, Error> {
@@ -123,6 +131,7 @@ impl RecordingProxy {
             client,
             origins,
             recordings: TaskTracker::new(),
+            finalizing: Arc::new(Semaphore::new(FINALIZERS)),
         })
     }
 
@@ -132,6 +141,7 @@ impl RecordingProxy {
             let state = Proxy {
                 client: self.client.clone(),
                 recordings: self.recordings.clone(),
+                finalizing: self.finalizing.clone(),
                 base: url.as_str().trim_end_matches('/').into(),
                 provider: *provider,
                 store: store.clone(),
@@ -207,6 +217,12 @@ fn content_length(headers: &HeaderMap) -> Option<u64> {
         .ok()
 }
 
+enum RequestBody {
+    /// Already buffered and inspected before dispatch.
+    Ready(Value, HttpMetadata),
+    Streamed(Capture, HttpMetadata),
+}
+
 struct RecordedRequest {
     id: i64,
     snapshot_id: Option<String>,
@@ -215,12 +231,23 @@ struct RecordedRequest {
 impl Proxy {
     fn record_request(
         &self,
-        captured: impl Future<Output = Result<(Value, HttpMetadata), Error>> + Send + 'static,
+        source: RequestBody,
         snapshot_id: Option<String>,
     ) -> JoinHandle<Result<RecordedRequest, Error>> {
         let proxy = self.clone();
         self.recordings.spawn(async move {
-            let (body, http) = captured.await?;
+            let source = match source {
+                RequestBody::Ready(body, http) => Ok((body, http)),
+                RequestBody::Streamed(capture, http) => Err((capture.collect().await?, http)),
+            };
+            let _permit = proxy.finalizing.acquire().await.expect("never closed");
+            let (body, http) = match source {
+                Ok(ready) => ready,
+                Err((collected, http)) => {
+                    let (body, _, http) = collected.record(http, None).await?;
+                    (body, http)
+                }
+            };
             let kind = EventKind::Request {
                 provider: proxy.provider.name().into(),
                 body,
@@ -246,8 +273,12 @@ impl Proxy {
         status: StatusCode,
         request: JoinHandle<Result<RecordedRequest, Error>>,
     ) -> Result<(), Error> {
-        let (body, usage, http) = capture.finish(http, Some(self.provider)).await?;
+        let collected = capture.collect().await?;
+        // Wait for the request event before taking a permit: the request task
+        // needs one too, and permits held while waiting could deadlock.
         let request = request.await??;
+        let _permit = self.finalizing.acquire().await.expect("never closed");
+        let (body, usage, http) = collected.record(http, Some(self.provider)).await?;
         let kind = EventKind::Response {
             request_id: request.id,
             status: status.as_u16(),
@@ -331,17 +362,24 @@ async fn forward(State(proxy): State<Proxy>, request: Request) -> Response {
                 return (StatusCode::BAD_REQUEST, "incomplete inference request").into_response();
             }
         };
-        let raw = bytes.clone();
         http.complete = true;
-        let Ok((value, http)) = tokio::task::spawn_blocking(move || {
-            let (value, _) = capture::inspect(raw.to_vec(), &http, None);
-            (value, http)
-        })
-        .await
-        else {
-            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        let oversized = bytes.len() as u64 > RECORD_LIMIT;
+        let (value, http) = if oversized {
+            (capture::omitted(bytes.len() as u64), http)
+        } else {
+            let raw = bytes.clone();
+            let Ok(inspected) = tokio::task::spawn_blocking(move || {
+                let (value, _) = capture::inspect(raw.to_vec(), &http, None);
+                (value, http)
+            })
+            .await
+            else {
+                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+            };
+            inspected
         };
-        let snapshot = if tools_enabled(&value) {
+        // A body too large to record cannot be checked for tools: checkpoint anyway.
+        let snapshot = if oversized || tools_enabled(&value) {
             match proxy
                 .store
                 .checkpoint(proxy.session_id, proxy.branch_id, "pre_tool_call")
@@ -360,7 +398,7 @@ async fn forward(State(proxy): State<Proxy>, request: Request) -> Response {
         } else {
             None
         };
-        request_event = proxy.record_request(async move { Ok((value, http)) }, snapshot);
+        request_event = proxy.record_request(RequestBody::Ready(value, http), snapshot);
         builder = builder.body(bytes);
     } else {
         let empty = body.is_end_stream();
@@ -372,13 +410,7 @@ async fn forward(State(proxy): State<Proxy>, request: Request) -> Response {
                 content_length(&headers)
             },
         );
-        request_event = proxy.record_request(
-            async move {
-                let (value, _, http) = capture.finish(http, None).await?;
-                Ok((value, http))
-            },
-            None,
-        );
+        request_event = proxy.record_request(RequestBody::Streamed(capture, http), None);
         if !empty {
             // Drain the incoming upload even if the upstream rejects it early.
             let (tx, mut rx) = tokio::sync::mpsc::channel(1);

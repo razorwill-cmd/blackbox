@@ -490,3 +490,115 @@ async fn failed_pre_tool_checkpoint_stops_upstream_dispatch() {
     assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
     assert_eq!(seen.load(Ordering::Relaxed), 0);
 }
+
+#[tokio::test]
+async fn oversized_bodies_pass_through_whole_but_record_only_their_size() {
+    const SIZE: usize = 33 * 1024 * 1024;
+    let root = tempdir().unwrap();
+    let store = Store::open(root.path()).await.unwrap();
+    let (session, branch) = store.create_session("large").await.unwrap();
+    let mut servers = JoinSet::new();
+    let upstream = listen(
+        Router::new().fallback(|request: Request| async move {
+            let body = axum::body::to_bytes(request.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            Response::builder()
+                .header("content-type", "text/plain")
+                .header("x-received", body.len())
+                .body(Body::from(vec![b'r'; SIZE]))
+                .unwrap()
+        }),
+        &mut servers,
+    )
+    .await;
+    let app = router(
+        store.clone(),
+        &branch,
+        Upstreams {
+            openai: &upstream,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let addr = listen(app, &mut servers).await;
+    // No tools, but too large to inspect, so the proxy must checkpoint anyway.
+    let request = format!("{{\"model\":\"m\",\"pad\":\"{}\"}}", "q".repeat(SIZE));
+    let response = Client::new()
+        .post(format!("{addr}/openai/v1/chat/completions"))
+        .header("content-type", "application/json")
+        .body(request.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        response.headers()["x-received"],
+        request.len().to_string().as_str()
+    );
+    assert_eq!(response.bytes().await.unwrap().len(), SIZE);
+
+    // The forced checkpoint, the request, and the response.
+    let events = timeout(LIMIT, async {
+        loop {
+            let events = store.events(session.id).await.unwrap();
+            if events.len() == 3 {
+                break events;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("recorder did not persist all events");
+    assert!(matches!(events[0].kind, EventKind::Snapshot));
+    let events = &events[1..];
+    let omitted = |e: &Event, bytes: usize| match &e.kind {
+        EventKind::Request { body, .. } | EventKind::Response { body, .. } => {
+            assert_eq!(body["bytes"], bytes as u64);
+            assert!(body["omitted"].is_string());
+        }
+        other => panic!("unexpected {other:?}"),
+    };
+    omitted(&events[0], request.len());
+    omitted(&events[1], SIZE);
+    assert!(events[0].snapshot_id.is_some());
+    assert!(events[1].http.as_ref().unwrap().complete);
+}
+
+#[tokio::test]
+async fn many_concurrent_exchanges_all_record_with_bounded_finalizers() {
+    let root = tempdir().unwrap();
+    let store = Store::open(root.path()).await.unwrap();
+    let (session, branch) = store.create_session("burst").await.unwrap();
+    let mut servers = JoinSet::new();
+    let upstream = listen(
+        Router::new().fallback(|| async { "{\"ok\":true}" }),
+        &mut servers,
+    )
+    .await;
+    let app = router(
+        store.clone(),
+        &branch,
+        Upstreams {
+            openai: &upstream,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let addr = listen(app, &mut servers).await;
+    let client = Client::new();
+    let mut calls = JoinSet::new();
+    for i in 0..24 {
+        let (client, url) = (client.clone(), format!("{addr}/openai/v1/models?n={i}"));
+        calls.spawn(async move { client.get(url).send().await.unwrap().bytes().await.unwrap() });
+    }
+    while let Some(done) = calls.join_next().await {
+        done.unwrap();
+    }
+    timeout(LIMIT, async {
+        while store.events(session.id).await.unwrap().len() < 48 {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("recorder stalled under concurrent exchanges");
+}

@@ -132,7 +132,8 @@ async fn exercise_server() {
             "blackbox_status",
             "blackbox_branch",
             "blackbox_diff",
-            "blackbox_rewind"
+            "blackbox_rewind",
+            "blackbox_search"
         ])
     );
     let first = client

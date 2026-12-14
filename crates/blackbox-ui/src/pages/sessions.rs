@@ -159,6 +159,7 @@ pub fn Sessions(recorder: Recorder) -> impl IntoView {
                             })>{label}{matches!(column, Column::Created | Column::Last).then(|| format!(" ({})", crate::format::zone()))}<span class="sort-mark" aria-hidden="true">{move || match state() { "descending" => "↓", "ascending" => "↑", _ => "" }}</span></button>
                         </th>}
                     }).collect_view()}
+                    <th scope="col">"Export"</th>
                 </tr></thead>
                 <tbody>
                     <For each=move || rows.get() key=|row| (row.session.id, row.stats.clone()) children=move |row| {
@@ -179,6 +180,11 @@ pub fn Sessions(recorder: Recorder) -> impl IntoView {
                             <td class="num mono" title="Estimated from list prices, not an invoice. ≥ means some responses could not be priced.">
                                 {num(|s| bounded(s.priced, s.usage_expected, dollars(s.cost_usd_micros)))}</td>
                             <td class="mono">{num(|s| s.last_event_ms.map(date_time).unwrap_or_else(|| "—".into()))}</td>
+                            <td class="mono">
+                                <a class="button ghost" href=format!("/api/sessions/{id}/export?format=md") download=format!("blackbox-session-{id}.md")>"MD"</a>
+                                " "
+                                <a class="button ghost" href=format!("/api/sessions/{id}/export?format=json") download=format!("blackbox-session-{id}.json")>"JSON"</a>
+                            </td>
                         </tr>}
                     }/>
                 </tbody>

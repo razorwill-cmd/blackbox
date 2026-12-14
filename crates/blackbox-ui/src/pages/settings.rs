@@ -175,6 +175,7 @@ impl Form {
                 anthropic: text(self.anthropic),
                 llama: text(self.llama),
             },
+            guardrails: Default::default(),
         })
     }
 }

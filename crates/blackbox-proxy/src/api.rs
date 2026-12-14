@@ -37,10 +37,12 @@ use serde_json::json;
 pub fn routes(store: Store, token: ApiToken) -> Router {
     let api = Router::new()
         .route("/api/sessions", get(sessions).post(create_session))
+        .route("/api/search", get(search))
         .route("/api/stats/sessions", get(session_stats))
         .route("/api/stats/usage", get(usage_stats))
         .route("/api/sessions/{id}/branches", get(branches))
         .route("/api/sessions/{id}/events", get(events).post(checkpoint))
+        .route("/api/sessions/{id}/export", get(export_session))
         .route("/api/snapshots/{id}/diff", get(diff))
         .route("/api/sessions/{id}/rewind/{event_id}", post(rewind))
         .route("/api/snapshots", get(snapshots))
@@ -59,6 +61,7 @@ pub fn routes(store: Store, token: ApiToken) -> Router {
     let login = Router::new()
         .route("/auth", get(crate::auth::login))
         .with_state(token.clone());
+    let health = Router::new().route("/api/health", get(health));
     let activity = Router::new()
         .route("/api/integrations/antigravity", post(antigravity_activity))
         .route("/api/integrations/agent-activity", post(agent_activity))
@@ -72,7 +75,89 @@ pub fn routes(store: Store, token: ApiToken) -> Router {
         });
     api.merge(activity)
         .merge(login)
+        .merge(health)
         .layer(middleware::from_fn(check_origin))
+}
+
+async fn health() -> Json<serde_json::Value> {
+    Json(json!({
+        "status": "ok",
+        "version": env!("CARGO_PKG_VERSION"),
+    }))
+}
+
+#[derive(Deserialize)]
+struct SearchQuery {
+    #[serde(default)]
+    q: String,
+    session: Option<i64>,
+    limit: Option<u32>,
+}
+
+async fn search(
+    State(store): State<Store>,
+    Query(query): Query<SearchQuery>,
+) -> Result<Json<Vec<blackbox_core::SearchHit>>, ApiError> {
+    let limit = query.limit.unwrap_or(40).clamp(1, 200);
+    Ok(Json(
+        store.search_events(&query.q, query.session, limit).await?,
+    ))
+}
+
+#[derive(Deserialize)]
+struct ExportQuery {
+    format: Option<String>,
+}
+
+async fn export_session(
+    State(store): State<Store>,
+    Path(session_id): Path<i64>,
+    Query(query): Query<ExportQuery>,
+) -> Result<Response, ApiError> {
+    let fmt = query.format.as_deref().unwrap_or("md");
+    if fmt.eq_ignore_ascii_case("json") {
+        let sessions = store.sessions().await?;
+        let session = sessions
+            .into_iter()
+            .find(|s| s.id == session_id)
+            .ok_or(ApiError::Client(StatusCode::NOT_FOUND, "session not found"))?;
+        let events = store.events(session_id).await?;
+        let usage = store.usage_stats(Some(session_id)).await?;
+        let body = serde_json::to_string_pretty(&json!({
+            "session": session,
+            "usage": usage,
+            "events": events,
+        }))
+        .map_err(|_| {
+            ApiError::Client(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "failed to serialize session export",
+            )
+        })?;
+        return Ok((
+            [
+                (header::CONTENT_TYPE, "application/json; charset=utf-8"),
+                (
+                    header::CONTENT_DISPOSITION,
+                    &format!("attachment; filename=\"blackbox-session-{session_id}.json\""),
+                ),
+            ],
+            body,
+        )
+            .into_response());
+    }
+    let md = store.export_session_markdown(session_id).await?;
+    Ok((
+        [
+            (header::CONTENT_TYPE, "text/markdown; charset=utf-8"),
+            (
+                header::CONTENT_DISPOSITION,
+                &format!("attachment; filename=\"blackbox-session-{session_id}.md\""),
+            ),
+        ],
+        md,
+    )
+        .into_response())
 }
 
 #[derive(Clone)]

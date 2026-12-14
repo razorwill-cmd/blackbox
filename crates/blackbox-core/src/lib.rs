@@ -305,6 +305,54 @@ pub struct ConfigFile {
     pub storage_quota_mib: Option<u64>,
     #[serde(default, skip_serializing_if = "ConfigUpstreams::is_empty")]
     pub upstreams: ConfigUpstreams,
+    #[serde(default, skip_serializing_if = "ConfigGuardrails::is_empty")]
+    pub guardrails: ConfigGuardrails,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConfigGuardrails {
+    /// Alert when a single session's estimated spend reaches this many USD cents (e.g. 500 = $5.00).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_session_cents: Option<u64>,
+    /// Alert when trailing 24h estimated spend reaches this many USD cents.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_daily_cents: Option<u64>,
+    /// Alert when consecutive HTTP >=400 responses reach this count (default: 5).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_consecutive_errors: Option<u32>,
+}
+
+impl ConfigGuardrails {
+    pub fn is_empty(&self) -> bool {
+        self.max_session_cents.is_none()
+            && self.max_daily_cents.is_none()
+            && self.max_consecutive_errors.is_none()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GuardrailSettings {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_session_cents: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_daily_cents: Option<u64>,
+    #[serde(default = "default_max_consecutive_errors")]
+    pub max_consecutive_errors: u32,
+}
+
+fn default_max_consecutive_errors() -> u32 {
+    5
+}
+
+impl Default for GuardrailSettings {
+    fn default() -> Self {
+        Self {
+            max_session_cents: None,
+            max_daily_cents: None,
+            max_consecutive_errors: default_max_consecutive_errors(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -334,6 +382,8 @@ pub struct RecorderSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub storage_quota_mib: Option<u64>,
     pub upstreams: UpstreamUrls,
+    #[serde(default)]
+    pub guardrails: GuardrailSettings,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -566,6 +616,48 @@ pub struct RunRecord {
     pub outcome: Option<RunOutcome>,
     pub exit_code: Option<i32>,
     pub signal: Option<i32>,
+}
+
+/// One full-text search hit across recorded events.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchHit {
+    pub event_id: i64,
+    pub session_id: i64,
+    pub branch_id: i64,
+    pub created_at_ms: i64,
+    pub kind: String,
+    pub snippet: String,
+}
+
+/// One active spend or error-loop guardrail alert.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GuardrailAlert {
+    pub code: String,
+    pub severity: String,
+    pub message: String,
+}
+
+/// `GET /api/guardrails`: current spend, consecutive error streak, thresholds, and active alerts.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GuardrailStatus {
+    pub session_cost_micros: u64,
+    pub daily_cost_micros: u64,
+    pub consecutive_errors: u32,
+    pub max_session_cents: Option<u64>,
+    pub max_daily_cents: Option<u64>,
+    pub max_consecutive_errors: u32,
+    pub alerts: Vec<GuardrailAlert>,
+}
+
+/// One project registered in `~/.config/blackbox/projects.json`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectEntry {
+    pub name: String,
+    pub path: String,
+    pub port: Option<u16>,
+    pub pid: Option<u32>,
+    pub running: bool,
+    pub last_seen_ms: i64,
 }
 
 #[cfg(test)]

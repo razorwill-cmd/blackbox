@@ -3,7 +3,9 @@ mod antigravity;
 mod assets;
 mod config;
 mod config_api;
+mod daemon;
 mod recorder;
+mod registry;
 mod run;
 
 use std::path::PathBuf;
@@ -41,6 +43,28 @@ enum Command {
     ConnectAgents,
     /// Connect Antigravity lifecycle hooks to running project dashboards.
     ConnectAntigravity,
+    /// Show whether a Blackbox recorder is running for this project.
+    Status {
+        #[arg(long, default_value = ".")]
+        project: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Stop the running Blackbox recorder for this project.
+    Stop {
+        #[arg(long, default_value = ".")]
+        project: PathBuf,
+    },
+    /// Manage a systemd `--user` background service for this project.
+    Service {
+        #[command(subcommand)]
+        action: ServiceAction,
+    },
+    /// List all Blackbox projects registered on this machine.
+    Projects {
+        #[arg(long)]
+        json: bool,
+    },
     /// Start the loopback recording proxy and history API.
     ///
     /// Settings come from these flags, then `.blackbox/config.toml`, then the
@@ -154,6 +178,22 @@ enum Command {
     },
 }
 
+#[derive(clap::Subcommand)]
+enum ServiceAction {
+    /// Install and start a systemd `--user` service for this project.
+    Install {
+        #[arg(long, default_value = ".")]
+        project: PathBuf,
+        #[arg(long, default_value_t = config::DEFAULT_PORT)]
+        port: u16,
+    },
+    /// Stop and remove the systemd `--user` service for this project.
+    Uninstall {
+        #[arg(long, default_value = ".")]
+        project: PathBuf,
+    },
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let command = Cli::parse().command;
@@ -251,6 +291,59 @@ async fn main() -> Result<()> {
             let settings = config::resolve(config::load(&project)?, config::Flags::default())?;
             print!("{}", config::render(&settings)?);
         }
+        Command::Status { project, json } => {
+            let st = daemon::status(&project).await;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&st)?);
+            } else if st.running {
+                println!(
+                    "Blackbox is running for {} (PID {}, port {}, healthy: {})",
+                    st.project,
+                    st.pid.map_or("unknown".into(), |p| p.to_string()),
+                    st.port.map_or("unknown".into(), |p| p.to_string()),
+                    if st.healthy { "yes" } else { "no" }
+                );
+            } else {
+                println!("Blackbox is not running for {}.", st.project);
+            }
+        }
+        Command::Stop { project } => {
+            if daemon::stop(&project)? {
+                println!("Stopped Blackbox recorder for {}.", project.display());
+            } else {
+                println!(
+                    "No running Blackbox recorder found for {}.",
+                    project.display()
+                );
+            }
+        }
+        Command::Service { action } => match action {
+            ServiceAction::Install { project, port } => {
+                println!("{}", daemon::install_service(&project, port)?);
+            }
+            ServiceAction::Uninstall { project } => {
+                println!("{}", daemon::uninstall_service(&project)?);
+            }
+        },
+        Command::Projects { json } => {
+            let entries = registry::load_all();
+            if json {
+                println!("{}", serde_json::to_string_pretty(&entries)?);
+            } else if entries.is_empty() {
+                println!("No Blackbox projects registered yet.");
+            } else {
+                for entry in entries {
+                    let state = if entry.running { "running" } else { "stopped" };
+                    let port = entry
+                        .port
+                        .map_or("—".into(), |p| format!("http://127.0.0.1:{p}"));
+                    println!(
+                        "{:<22} {:<8} {:<24} {}",
+                        entry.name, state, port, entry.path
+                    );
+                }
+            }
+        }
         Command::Start {
             port,
             project,
@@ -274,13 +367,21 @@ async fn main() -> Result<()> {
             let settings = config::resolve(config::load(&project)?, flags.clone())?;
             let port = settings.port;
             let serving = recorder::serve(&project, flags, settings, port, "Proxy").await?;
+            let pid = std::process::id();
+            if let Err(error) = daemon::write_pid(&project, pid) {
+                tracing::warn!(%error, "could not write server.pid");
+            }
+            registry::register_running(&project, serving.address.port(), pid);
             if let Err(error) = antigravity::publish_dashboard(&project, serving.address.port()) {
                 tracing::warn!(%error, "could not publish dashboard port for agent hooks");
             }
             tracing::info!(address = %serving.address, session_id = serving.session.id, "Blackbox proxy listening");
             // The link signs the browser in; keep it out of shared logs.
             println!("Dashboard: {}", serving.dashboard());
-            serving.until_interrupted().await?;
+            let run_result = serving.until_interrupted().await;
+            daemon::clear_pid(&project);
+            registry::mark_stopped(&project);
+            run_result?;
         }
         Command::Rewind {
             session_id,

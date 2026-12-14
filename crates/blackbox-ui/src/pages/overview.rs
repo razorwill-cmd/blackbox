@@ -1,4 +1,4 @@
-use blackbox_core::{EventKind, SessionStats};
+use blackbox_core::{EventKind, GuardrailStatus, ProjectEntry, SearchHit, SessionStats};
 use leptos::prelude::*;
 
 use super::PageHeader;
@@ -268,6 +268,7 @@ pub fn Overview(recorder: Recorder) -> impl IntoView {
                 on:click=move |_| customizing.update(|c| *c = !*c)>"Customize"</button>
         </PageHeader>
         <Show when=move || !prefs.welcomed.get()><Welcome/></Show>
+        <GuardrailBanner recorder/>
         <crate::app::OlderHistory recorder what="Charts, providers, models and recent activity cover the loaded events; the totals cover the whole session."/>
         {move || recorder.sessions_error.get().or_else(|| recorder.history_error.get())
             .filter(|_| !recorder.signed_out.get())
@@ -313,6 +314,8 @@ pub fn Overview(recorder: Recorder) -> impl IntoView {
             <ChartPanel id="models"><Ranking rows=models unit="requests" empty="No requests recorded yet."/></ChartPanel>
         </div>
         <Show when=move || shown("recent")><Recent recorder/></Show>
+        <HistorySearch recorder/>
+        <RegisteredProjects/>
     }
 }
 
@@ -401,5 +404,146 @@ fn Welcome() -> impl IntoView {
                 <p class="note">"Press "<kbd>"Ctrl K"</kbd>" (or "<kbd>"⌘ K"</kbd>") to search pages, sessions and events, and "<kbd>"?"</kbd>" for keyboard shortcuts."</p>
             </div>
         </section>
+    }
+}
+
+#[component]
+fn GuardrailBanner(recorder: Recorder) -> impl IntoView {
+    let status = LocalResource::new(move || {
+        recorder.events.with(|e| e.len());
+        async move { get::<GuardrailStatus>("/api/guardrails").await.ok() }
+    });
+    view! {
+        {move || {
+            let Some(Some(st)) = status.get() else {
+                return None;
+            };
+            if st.alerts.is_empty() {
+                return None;
+            }
+            Some(view! {
+                <div class="banner danger" role="alert">
+                    <Icon name="shield"/>
+                    <div>
+                        {st.alerts.into_iter().map(|a| view! { <div><strong>{a.code}": "</strong>{a.message}</div> }).collect_view()}
+                    </div>
+                </div>
+            })
+        }}
+    }
+}
+
+#[component]
+fn HistorySearch(recorder: Recorder) -> impl IntoView {
+    let router = expect_context::<Router>();
+    let input = RwSignal::new(String::new());
+    let submitted = RwSignal::new(String::new());
+    let results = LocalResource::new(move || {
+        let q = submitted.get();
+        async move {
+            let trimmed = q.trim().to_owned();
+            if trimmed.is_empty() {
+                return Ok::<Vec<SearchHit>, String>(Vec::new());
+            }
+            let encoded = js_sys::encode_uri_component(&trimmed);
+            get::<Vec<SearchHit>>(&format!("/api/search?q={encoded}&limit=25"))
+                .await
+                .map_err(|e| e.to_string())
+        }
+    });
+    let on_submit = move |ev: leptos::ev::SubmitEvent| {
+        ev.prevent_default();
+        submitted.set(input.get_untracked());
+    };
+    view! {
+        <section class="panel" aria-labelledby="search-title">
+            <div class="panel-head">
+                <div class="heading"><Icon name="search"/><h2 id="search-title">"Full-text history search"</h2></div>
+            </div>
+            <div class="pad">
+                <form class="inline-form" on:submit=on_submit>
+                    <label class="field">
+                        <span class="sr-only">"Search recorded events"</span>
+                        <input
+                            type="search"
+                            placeholder="Search prompts, responses, tools, snapshots across all sessions…"
+                            prop:value=move || input.get()
+                            on:input=move |ev| input.set(event_target_value(&ev))
+                        />
+                    </label>
+                    <button class="button" type="submit"><Icon name="search"/>"Search"</button>
+                </form>
+                {move || match results.get() {
+                    Some(Err(err)) => view! { <p class="form-error" role="alert">{err}</p> }.into_any(),
+                    Some(Ok(hits)) if !hits.is_empty() => view! {
+                        <ol class="activity">
+                            {hits.into_iter().map(|hit| {
+                                let sid = hit.session_id;
+                                let eid = hit.event_id;
+                                view! {
+                                    <li>
+                                        <button class="activity-row" on:click=move |_| {
+                                            recorder.session.set(Some(sid));
+                                            recorder.cursor.set(Some(eid));
+                                            router.go(Page::Timeline);
+                                        }>
+                                            <span class="kind">{hit.kind}</span>
+                                            <code class="activity-id">{format!("S#{sid} · #{eid}")}</code>
+                                            <span class="activity-summary">{hit.snippet}</span>
+                                            <time>{time(hit.created_at_ms)}</time>
+                                        </button>
+                                    </li>
+                                }
+                            }).collect_view()}
+                        </ol>
+                    }.into_any(),
+                    Some(Ok(_)) if !submitted.with(|s| s.trim().is_empty()) => {
+                        view! { <p class="note">"No matching events found."</p> }.into_any()
+                    }
+                    _ => view! { <span/> }.into_any(),
+                }}
+            </div>
+        </section>
+    }
+}
+
+#[component]
+fn RegisteredProjects() -> impl IntoView {
+    let projects = LocalResource::new(|| async move {
+        get::<Vec<ProjectEntry>>("/api/projects")
+            .await
+            .unwrap_or_default()
+    });
+    view! {
+        {move || {
+            let list = projects.get().unwrap_or_default();
+            if list.len() <= 1 {
+                return None;
+            }
+            Some(view! {
+                <section class="panel" aria-labelledby="projects-title">
+                    <div class="panel-head">
+                        <div class="heading"><Icon name="folder"/><h2 id="projects-title">"Registered projects"</h2></div>
+                    </div>
+                    <div class="pad">
+                        <ol class="activity">
+                            {list.into_iter().map(|p| {
+                                let href = p.port.map(|port| format!("http://127.0.0.1:{port}/"));
+                                view! {
+                                    <li class="activity-row">
+                                        <span class="kind">{if p.running { "Running" } else { "Stopped" }}</span>
+                                        <strong>{p.name}</strong>
+                                        <code class="activity-summary">{p.path}</code>
+                                        {href.map(|u| view! {
+                                            <a class="button ghost" href=u target="_blank" rel="noreferrer">"Open"<Icon name="external"/></a>
+                                        })}
+                                    </li>
+                                }
+                            }).collect_view()}
+                        </ol>
+                    </div>
+                </section>
+            })
+        }}
     }
 }

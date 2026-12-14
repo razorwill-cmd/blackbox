@@ -14,7 +14,7 @@ use axum::{
     http::{HeaderMap, StatusCode, header::IF_MATCH},
     routing::get,
 };
-use blackbox_core::RecorderConfig;
+use blackbox_core::{GuardrailAlert, GuardrailStatus, ProjectEntry, RecorderConfig};
 use blackbox_proxy::ApiToken;
 use serde::Serialize;
 
@@ -25,6 +25,8 @@ pub struct ConfigState {
     pub project: PathBuf,
     pub flags: Flags,
     pub running: Settings,
+    pub store: blackbox_store::Store,
+    pub session_id: i64,
     /// Held while a save checks the revision and replaces the file.
     pub lock: Arc<tokio::sync::Mutex<()>>,
 }
@@ -49,9 +51,88 @@ pub fn routes(state: ConfigState, token: ApiToken) -> Router {
     blackbox_proxy::protect(
         Router::new()
             .route("/api/config", get(read).put(write))
+            .route("/api/projects", get(projects))
+            .route("/api/guardrails", get(guardrails))
             .with_state(state),
         token,
     )
+}
+
+async fn projects() -> Json<Vec<ProjectEntry>> {
+    Json(crate::registry::load_all())
+}
+
+async fn guardrails(State(state): State<ConfigState>) -> Result<Json<GuardrailStatus>, Failure> {
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    let day_ago = now_ms - 86_400_000;
+    let session_cost_micros = state
+        .store
+        .cost_micros_since(0, Some(state.session_id))
+        .await
+        .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let daily_cost_micros = state
+        .store
+        .cost_micros_since(day_ago, None)
+        .await
+        .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let consecutive_errors = state
+        .store
+        .consecutive_http_errors(Some(state.session_id))
+        .await
+        .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    let g = &state.running.guardrails;
+    let mut alerts = Vec::new();
+    if let Some(max_cents) = g.max_session_cents {
+        let limit_micros = max_cents.saturating_mul(10_000);
+        if session_cost_micros >= limit_micros {
+            alerts.push(GuardrailAlert {
+                code: "session_spend_limit".into(),
+                severity: "critical".into(),
+                message: format!(
+                    "Session spend (${:.2}) reached limit (${:.2})",
+                    session_cost_micros as f64 / 1_000_000.0,
+                    max_cents as f64 / 100.0
+                ),
+            });
+        }
+    }
+    if let Some(max_cents) = g.max_daily_cents {
+        let limit_micros = max_cents.saturating_mul(10_000);
+        if daily_cost_micros >= limit_micros {
+            alerts.push(GuardrailAlert {
+                code: "daily_spend_limit".into(),
+                severity: "critical".into(),
+                message: format!(
+                    "24h spend (${:.2}) reached daily limit (${:.2})",
+                    daily_cost_micros as f64 / 1_000_000.0,
+                    max_cents as f64 / 100.0
+                ),
+            });
+        }
+    }
+    if g.max_consecutive_errors > 0 && consecutive_errors >= g.max_consecutive_errors {
+        alerts.push(GuardrailAlert {
+            code: "error_loop".into(),
+            severity: "warning".into(),
+            message: format!(
+                "{consecutive_errors} consecutive HTTP errors detected in this session"
+            ),
+        });
+    }
+
+    Ok(Json(GuardrailStatus {
+        session_cost_micros,
+        daily_cost_micros,
+        consecutive_errors,
+        max_session_cents: g.max_session_cents,
+        max_daily_cents: g.max_daily_cents,
+        max_consecutive_errors: g.max_consecutive_errors,
+        alerts,
+    }))
 }
 
 fn describe(state: &ConfigState, file: File, revision: String) -> Result<RecorderConfig, Failure> {

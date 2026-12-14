@@ -59,12 +59,14 @@ pub async fn serve(
         ApiToken::load_or_create(project).context("could not read or create the API token")?;
     let (session, branch) = store.create_session(name).await?;
     let app = proxy
-        .router(store, &branch, token.clone())
+        .router(store.clone(), &branch, token.clone())
         .merge(config_api::routes(
             config_api::ConfigState {
                 project: project.to_path_buf(),
                 flags,
                 running: settings.clone(),
+                store,
+                session_id: session.id,
                 lock: Default::default(),
             },
             token.clone(),

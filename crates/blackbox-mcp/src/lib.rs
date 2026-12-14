@@ -52,6 +52,17 @@ struct Fork {
     from_event_id: Option<i64>,
 }
 
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct Search {
+    /// Keywords to search across recorded prompts, responses, tool calls, and checkpoints.
+    query: String,
+    /// Optional session ID to narrow the search.
+    session_id: Option<i64>,
+    /// Maximum number of matches to return (1..=50, default 20).
+    limit: Option<u32>,
+}
+
 struct Cursor {
     branch: Branch,
     tip: Option<i64>,
@@ -238,6 +249,30 @@ impl Blackbox {
             "project": self.store.project_root(),
             "active": active,
             "recent_captures": recent,
+        })))
+    }
+
+    #[tool(
+        description = "Full-text search across recorded prompts, responses, tool calls, and checkpoints in this project.",
+        annotations(read_only_hint = true, open_world_hint = false)
+    )]
+    async fn blackbox_search(
+        &self,
+        Parameters(input): Parameters<Search>,
+    ) -> Result<CallToolResult, ToolError> {
+        let query = input.query.trim();
+        if query.is_empty() {
+            return Err(ToolError::Input("search query must be nonempty".into()));
+        }
+        let limit = input.limit.unwrap_or(20).clamp(1, 50);
+        let hits = self
+            .store
+            .search_events(query, input.session_id, limit)
+            .await?;
+        Ok(CallToolResult::structured(json!({
+            "query": query,
+            "count": hits.len(),
+            "hits": hits,
         })))
     }
 }

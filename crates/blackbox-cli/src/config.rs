@@ -25,7 +25,7 @@ pub const MAX_STORAGE_QUOTA_MIB: u64 = 1 << 24;
 pub use blackbox_core::ConfigFile as File;
 /// The settings `blackbox start` runs with.
 pub use blackbox_core::RecorderSettings as Settings;
-use blackbox_core::UpstreamUrls;
+use blackbox_core::{GuardrailSettings, UpstreamUrls};
 
 /// Overrides from the command line.
 #[derive(Clone, Debug, Default)]
@@ -121,6 +121,11 @@ pub fn resolve(file: File, flags: Flags) -> Result<Settings> {
             openai: pick(flags.openai, file.upstreams.openai, DEFAULT_OPENAI),
             anthropic: pick(flags.anthropic, file.upstreams.anthropic, DEFAULT_ANTHROPIC),
             llama: pick(flags.llama, file.upstreams.llama, DEFAULT_LLAMA),
+        },
+        guardrails: GuardrailSettings {
+            max_session_cents: file.guardrails.max_session_cents,
+            max_daily_cents: file.guardrails.max_daily_cents,
+            max_consecutive_errors: file.guardrails.max_consecutive_errors.unwrap_or(5),
         },
     })
 }

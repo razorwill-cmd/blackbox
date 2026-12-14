@@ -959,6 +959,171 @@ impl Store {
         .fetch_all(&self.pool)
         .await?)
     }
+
+    /// Full-text search across recorded events using the FTS5 index.
+    pub async fn search_events(
+        &self,
+        query: &str,
+        session_id: Option<i64>,
+        limit: u32,
+    ) -> Result<Vec<blackbox_core::SearchHit>> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return Ok(Vec::new());
+        }
+        // Quote each whitespace-separated term so punctuation never breaks FTS5 syntax.
+        let fts_query = trimmed
+            .split_whitespace()
+            .map(|term| format!("\"{}\"", term.replace('"', "\"\"")))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let limit = limit.clamp(1, 200);
+        Ok(sqlx::query(
+            "SELECT event_id, session_id, branch_id, created_at_ms, kind_type, \
+             snippet(events_fts, 5, '[', ']', '…', 20) AS snippet \
+             FROM events_fts \
+             WHERE events_fts MATCH ?1 AND (?2 IS NULL OR session_id = ?2) \
+             ORDER BY created_at_ms DESC LIMIT ?3",
+        )
+        .bind(fts_query)
+        .bind(session_id)
+        .bind(limit)
+        .try_map(|row: SqliteRow| {
+            Ok(blackbox_core::SearchHit {
+                event_id: row.try_get("event_id")?,
+                session_id: row.try_get("session_id")?,
+                branch_id: row.try_get("branch_id")?,
+                created_at_ms: row.try_get("created_at_ms")?,
+                kind: row.try_get("kind_type")?,
+                snippet: row.try_get("snippet")?,
+            })
+        })
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
+    /// Count trailing consecutive HTTP >=400 response events (for runaway-loop detection).
+    pub async fn consecutive_http_errors(&self, session_id: Option<i64>) -> Result<u32> {
+        let statuses: Vec<i64> = sqlx::query_scalar(
+            "SELECT CAST(json_extract(kind, '$.status') AS INTEGER) \
+             FROM events \
+             WHERE json_extract(kind, '$.type') = 'response' \
+               AND (?1 IS NULL OR session_id = ?1) \
+             ORDER BY id DESC LIMIT 50",
+        )
+        .bind(session_id)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut streak = 0u32;
+        for status in statuses {
+            if status >= 400 {
+                streak += 1;
+            } else {
+                break;
+            }
+        }
+        Ok(streak)
+    }
+
+    /// Total estimated USD microdollars spent since `since_ms` (optionally scoped to one session).
+    pub async fn cost_micros_since(&self, since_ms: i64, session_id: Option<i64>) -> Result<u64> {
+        let total: Option<i64> = sqlx::query_scalar(
+            "SELECT SUM(CAST(json_extract(kind, '$.usage.cost_usd_micros') AS INTEGER)) \
+             FROM events \
+             WHERE json_extract(kind, '$.type') = 'response' \
+               AND created_at_ms >= ?1 \
+               AND (?2 IS NULL OR session_id = ?2)",
+        )
+        .bind(since_ms)
+        .bind(session_id)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(total.unwrap_or(0).max(0) as u64)
+    }
+
+    /// Render a session's timeline, token/cost totals, and snapshots as a portable Markdown report.
+    pub async fn export_session_markdown(&self, session_id: i64) -> Result<String> {
+        let sessions = self.sessions().await?;
+        let session = sessions
+            .into_iter()
+            .find(|s| s.id == session_id)
+            .ok_or(sqlx::Error::RowNotFound)?;
+        let events = self.events(session_id).await?;
+        let usage = self.usage_stats(Some(session_id)).await?;
+
+        let mut out = String::new();
+        out.push_str(&format!(
+            "# Blackbox Session #{}: {}\n\n",
+            session.id, session.name
+        ));
+        out.push_str(&format!(
+            "- **Created (epoch ms)**: `{}`\n",
+            session.created_at_ms
+        ));
+        out.push_str(&format!("- **Events**: {}\n", events.len()));
+        out.push_str(&format!(
+            "- **Requests / Responses**: {} / {} (failed: {})\n",
+            usage.total.requests, usage.total.responses, usage.total.failed
+        ));
+        out.push_str(&format!(
+            "- **Tokens**: {} input · {} output\n",
+            usage.total.input_tokens, usage.total.output_tokens
+        ));
+        out.push_str(&format!(
+            "- **Estimated Cost**: `${:.4}`\n\n",
+            usage.total.cost_usd_micros as f64 / 1_000_000.0
+        ));
+        out.push_str("## Timeline\n\n| Event | Type | Summary | Snapshot |\n|---:|---|---|---|\n");
+        for e in &events {
+            let (kind_label, summary) = match &e.kind {
+                EventKind::Request { provider, .. } => {
+                    let path = e
+                        .http
+                        .as_ref()
+                        .map(|h| format!("{} {}", h.method, h.path_and_query))
+                        .unwrap_or_default();
+                    ("Request", format!("{provider} {path}").trim().to_owned())
+                }
+                EventKind::Response {
+                    status,
+                    request_id,
+                    usage,
+                    ..
+                } => {
+                    let cost = usage
+                        .as_ref()
+                        .and_then(|u| u.cost_usd_micros)
+                        .map(|c| format!(" · ${:.4}", c as f64 / 1_000_000.0))
+                        .unwrap_or_default();
+                    (
+                        "Response",
+                        format!("HTTP {status} (answers #{request_id}{cost})"),
+                    )
+                }
+                EventKind::Snapshot => ("Checkpoint", "Workspace snapshot".into()),
+                EventKind::Activity {
+                    app, event, tool, ..
+                } => (
+                    "Activity",
+                    match tool {
+                        Some(t) => format!("{app} · {event} · {t}"),
+                        None => format!("{app} · {event}"),
+                    },
+                ),
+            };
+            let snap = e
+                .snapshot_id
+                .as_deref()
+                .map(|s| format!("`{}`", &s[..s.len().min(12)]))
+                .unwrap_or_else(|| "—".into());
+            let clean = summary.replace('|', "\\|");
+            out.push_str(&format!(
+                "| #{} | {kind_label} | {clean} | {snap} |\n",
+                e.id
+            ));
+        }
+        Ok(out)
+    }
 }
 
 fn run_row(row: SqliteRow) -> sqlx::Result<RunRecord> {

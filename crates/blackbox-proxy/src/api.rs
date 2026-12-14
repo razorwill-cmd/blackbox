@@ -19,7 +19,7 @@ use axum::{
     http::{StatusCode, Uri, header, uri::Authority},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{get, patch, post},
 };
 use blackbox_core::{
     Branch, Event, EventKind, GcResult, PrivacyStatus, RecorderStatus, RestorePreview, RunRecord,
@@ -37,6 +37,11 @@ use serde_json::json;
 pub fn routes(store: Store, token: ApiToken) -> Router {
     let api = Router::new()
         .route("/api/sessions", get(sessions).post(create_session))
+        .route("/api/sessions/prune-empty", post(prune_empty_sessions))
+        .route(
+            "/api/sessions/{id}",
+            patch(rename_session).delete(delete_session),
+        )
         .route("/api/search", get(search))
         .route("/api/stats/sessions", get(session_stats))
         .route("/api/stats/usage", get(usage_stats))
@@ -262,31 +267,9 @@ async fn record_activity(
             "invalid agent activity",
         ));
     }
-    // Serialize lookup and creation so concurrent hooks for one conversation
-    // cannot create duplicate sessions on this dashboard.
+    // Keep one continuous timeline per AI app so users don't drown in duplicate sessions.
     let _guard = state.lock.lock().await;
-    let name = format!("Run · {} · {}", input.app, input.conversation_id);
-    let existing = state
-        .store
-        .sessions()
-        .await?
-        .into_iter()
-        .find(|s| s.name == name);
-    let (session, branch) = if let Some(session) = existing {
-        let branch = state
-            .store
-            .branches(session.id)
-            .await?
-            .into_iter()
-            .find(|b| b.name == "main")
-            .ok_or(ApiError::Client(
-                StatusCode::CONFLICT,
-                "agent session has no main branch",
-            ))?;
-        (session, branch)
-    } else {
-        state.store.create_session(&name).await?
-    };
+    let (session, branch) = state.store.find_or_create_session(&input.app).await?;
     state
         .store
         .log_event(
@@ -434,6 +417,48 @@ impl IntoResponse for ApiError {
 
 async fn sessions(State(store): State<Store>) -> Result<Json<Vec<Session>>, ApiError> {
     Ok(Json(store.sessions().await?))
+}
+
+#[derive(Deserialize)]
+struct RenameSession {
+    name: String,
+}
+
+async fn rename_session(
+    State(store): State<Store>,
+    Path(session_id): Path<i64>,
+    Json(body): Json<RenameSession>,
+) -> Result<Json<Session>, ApiError> {
+    let name = body.name.trim();
+    if name.is_empty() || name.len() > 200 {
+        return Err(ApiError::Client(
+            StatusCode::BAD_REQUEST,
+            "session name must be between 1 and 200 characters",
+        ));
+    }
+    Ok(Json(store.rename_session(session_id, name).await?))
+}
+
+async fn delete_session(
+    State(store): State<Store>,
+    Path(session_id): Path<i64>,
+) -> Result<StatusCode, ApiError> {
+    store.delete_session(session_id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize, Default)]
+struct PruneEmptyBody {
+    keep_session_id: Option<i64>,
+}
+
+async fn prune_empty_sessions(
+    State(store): State<Store>,
+    body: Option<Json<PruneEmptyBody>>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let keep = body.and_then(|Json(b)| b.keep_session_id);
+    let deleted = store.prune_empty_sessions(keep).await?;
+    Ok(Json(json!({ "deleted": deleted })))
 }
 
 #[derive(Deserialize)]

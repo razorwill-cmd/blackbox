@@ -57,7 +57,7 @@ pub async fn serve(
     let store = blackbox_store::Store::open(project).await?;
     let token =
         ApiToken::load_or_create(project).context("could not read or create the API token")?;
-    let (session, branch) = store.create_session(name).await?;
+    let (session, branch) = store.find_or_create_session(name).await?;
     let app = proxy
         .router(store.clone(), &branch, token.clone())
         .merge(config_api::routes(

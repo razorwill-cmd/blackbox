@@ -76,8 +76,7 @@ async fn native_hooks_create_separate_live_sessions_without_storing_prompt_or_to
         ("Claude Code", "PostToolUse"),
         ("Gemini CLI", "AfterTool"),
     ] {
-        let label = format!("Run · {name} · shared-123");
-        let session = sessions.iter().find(|s| s.name == label).unwrap();
+        let session = sessions.iter().find(|s| s.name == name).unwrap();
         let events = store.events(session.id).await.unwrap();
         assert_eq!(events.len(), 1);
         assert!(

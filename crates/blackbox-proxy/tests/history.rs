@@ -322,7 +322,7 @@ async fn antigravity_activity_is_authenticated_and_streamed_to_the_dashboard() {
     let WsMessage::SessionCreated(session) = next_message(&mut socket).await else {
         panic!("missing agent session")
     };
-    assert_eq!(session.name, "Run · Antigravity · conv-test");
+    assert_eq!(session.name, "Antigravity");
     assert!(matches!(
         next_message(&mut socket).await,
         WsMessage::BranchCreated(_)

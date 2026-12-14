@@ -79,7 +79,7 @@ async fn hooks_follow_live_project_without_recording_private_payloads() {
     let sessions = store.sessions().await.unwrap();
     let agent = sessions
         .iter()
-        .filter(|s| s.name == "Run · Antigravity · conv-123")
+        .filter(|s| s.name == "Antigravity")
         .collect::<Vec<_>>();
     assert_eq!(agent.len(), 1);
     let events = store.events(agent[0].id).await.unwrap();

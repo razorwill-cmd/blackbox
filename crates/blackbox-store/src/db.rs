@@ -960,6 +960,51 @@ impl Store {
         .await?)
     }
 
+    /// Return the newest session with `name` (and its `main` branch), or create it.
+    pub async fn find_or_create_session(&self, name: &str) -> Result<(Session, Branch)> {
+        let existing: Option<Session> =
+            sqlx::query("SELECT * FROM sessions WHERE name = ? ORDER BY id DESC LIMIT 1")
+                .bind(name)
+                .try_map(session_row)
+                .fetch_optional(&self.pool)
+                .await?;
+        if let Some(session) = existing {
+            let branch: Option<Branch> = sqlx::query(
+                "SELECT * FROM branches WHERE session_id = ? ORDER BY (name = 'main') DESC, id ASC LIMIT 1",
+            )
+            .bind(session.id)
+            .try_map(branch_row)
+            .fetch_optional(&self.pool)
+            .await?;
+            if let Some(branch) = branch {
+                return Ok((session, branch));
+            }
+            let branch = self.create_branch(session.id, "main", None).await?;
+            return Ok((session, branch));
+        }
+        self.create_session(name).await
+    }
+
+    /// Delete all sessions with 0 events, optionally keeping `keep_session_id`.
+    pub async fn prune_empty_sessions(&self, keep_session_id: Option<i64>) -> Result<u64> {
+        let ids: Vec<i64> = sqlx::query_scalar(
+            "SELECT s.id FROM sessions s \
+             LEFT JOIN events e ON e.session_id = s.id \
+             WHERE (?1 IS NULL OR s.id != ?1) \
+             GROUP BY s.id HAVING COUNT(e.id) = 0",
+        )
+        .bind(keep_session_id)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut count = 0u64;
+        for id in ids {
+            if self.delete_session(id).await.is_ok() {
+                count += 1;
+            }
+        }
+        Ok(count)
+    }
+
     /// Full-text search across recorded events using the FTS5 index.
     pub async fn search_events(
         &self,

@@ -7,7 +7,7 @@ use leptos::{prelude::*, task::spawn_local};
 
 use super::PageHeader;
 use crate::{
-    app::{Icon, bounded, count, date_time, dollars},
+    app::{Icon, Toasts, bounded, count, date_time, dollars},
     recorder::{ApiError, Recorder, decode, get},
     route::Page,
     shell::Router,
@@ -68,10 +68,21 @@ impl Row {
     }
 }
 
+#[derive(serde::Deserialize)]
+struct Pruned {
+    deleted: u64,
+}
+
 #[component]
 pub fn Sessions(recorder: Recorder) -> impl IntoView {
     let router = expect_context::<Router>();
+    let toasts = expect_context::<Toasts>();
     let reload = RwSignal::new(0u32);
+    let pruning = RwSignal::new(false);
+    let editing_id = RwSignal::new(None::<i64>);
+    let editing_name = RwSignal::new(String::new());
+    let confirm_delete = RwSignal::new(None::<i64>);
+    let busy_id = RwSignal::new(None::<i64>);
     // Refresh when sessions appear or the open session records something.
     Effect::new(move |_| {
         recorder.sessions.with(|s| s.len());
@@ -124,18 +135,147 @@ pub fn Sessions(recorder: Recorder) -> impl IntoView {
         recorder.select_session(id);
         router.go(Page::Overview);
     };
+    let empty_count = Memo::new(move |_| {
+        let recording_id = recorder.recording.get();
+        rows.with(|list| {
+            list.iter()
+                .filter(|r| {
+                    Some(r.session.id) != recording_id
+                        && r.stats.as_ref().is_some_and(|s| s.events == 0)
+                })
+                .count()
+        })
+    });
+    let prune_empty = move |_| {
+        if pruning.get_untracked() {
+            return;
+        }
+        pruning.set(true);
+        let keep = recorder.recording.get_untracked();
+        spawn_local(async move {
+            let result: Result<Pruned, ApiError> = async {
+                decode(
+                    Request::post("/api/sessions/prune-empty")
+                        .json(&serde_json::json!({ "keep_session_id": keep }))?
+                        .send()
+                        .await?,
+                )
+                .await
+            }
+            .await;
+            match result {
+                Ok(Pruned { deleted }) => {
+                    recorder.refresh();
+                    reload.update(|n| *n += 1);
+                    toasts.show(
+                        if deleted == 0 {
+                            "No empty sessions to remove.".to_owned()
+                        } else {
+                            format!(
+                                "Removed {deleted} empty {}.",
+                                if deleted == 1 { "session" } else { "sessions" }
+                            )
+                        },
+                        false,
+                    );
+                }
+                Err(e) => toasts.show(format!("Could not clean up sessions: {e}"), true),
+            }
+            pruning.set(false);
+        });
+    };
+    let save_rename = move |id: i64| {
+        let next = editing_name.get_untracked().trim().to_owned();
+        if next.is_empty() || busy_id.get_untracked().is_some() {
+            return;
+        }
+        busy_id.set(Some(id));
+        spawn_local(async move {
+            let result: Result<Session, ApiError> = async {
+                decode(
+                    Request::patch(&format!("/api/sessions/{id}"))
+                        .json(&serde_json::json!({ "name": next }))?
+                        .send()
+                        .await?,
+                )
+                .await
+            }
+            .await;
+            match result {
+                Ok(updated) => {
+                    recorder.sessions.update(|map| {
+                        map.insert(updated.id, updated);
+                    });
+                    editing_id.set(None);
+                    toasts.show("Session renamed.".to_owned(), false);
+                }
+                Err(e) => toasts.show(format!("Could not rename session: {e}"), true),
+            }
+            busy_id.set(None);
+        });
+    };
+    let do_delete = move |id: i64| {
+        if busy_id.get_untracked().is_some() {
+            return;
+        }
+        busy_id.set(Some(id));
+        spawn_local(async move {
+            let result: Result<(), ApiError> = async {
+                let response = Request::delete(&format!("/api/sessions/{id}"))
+                    .send()
+                    .await?;
+                if response.ok() {
+                    Ok(())
+                } else {
+                    Err(ApiError::Http(response.status(), response.status_text()))
+                }
+            }
+            .await;
+            match result {
+                Ok(()) => {
+                    confirm_delete.set(None);
+                    recorder.sessions.update(|map| {
+                        map.remove(&id);
+                    });
+                    if recorder.session.get_untracked() == Some(id) {
+                        let fallback = recorder.recording.get_untracked().or_else(|| {
+                            recorder
+                                .sessions
+                                .with_untracked(|m| m.keys().next_back().copied())
+                        });
+                        if let Some(next_id) = fallback {
+                            recorder.select_session(next_id);
+                        }
+                    }
+                    reload.update(|n| *n += 1);
+                    toasts.show(format!("Deleted session #{id}."), false);
+                }
+                Err(e) => toasts.show(format!("Could not delete session: {e}"), true),
+            }
+            busy_id.set(None);
+        });
+    };
     let subtitle = Signal::derive(move || {
         let n = recorder.sessions.with(|s| s.len());
         format!(
-            "{n} recording {} in this project",
+            "{n} {} · each AI app shares one continuous timeline",
             if n == 1 { "session" } else { "sessions" }
         )
     });
     view! {
-        <PageHeader title="Sessions" subtitle>
+        <PageHeader title="Sessions & Reports" subtitle>
             <label class="field search-field"><Icon name="search"/><span class="sr-only">"Search sessions"</span>
                 <input type="search" placeholder="Search by name or #id" aria-label="Search sessions"
                     prop:value=move || query.get() on:input=move |ev| query.set(event_target_value(&ev))/></label>
+            <Show when=move || empty_count.get() != 0>
+                <button class="button" on:click=prune_empty disabled=move || pruning.get()>
+                    {move || if pruning.get() {
+                        "Cleaning…".to_owned()
+                    } else {
+                        format!("Clean up {} empty", empty_count.get())
+                    }}
+                </button>
+            </Show>
             <button class="button" on:click=move |_| { recorder.refresh(); reload.update(|n| *n += 1); }><Icon name="refresh"/>"Refresh"</button>
         </PageHeader>
         <NewSession recorder/>
@@ -159,17 +299,34 @@ pub fn Sessions(recorder: Recorder) -> impl IntoView {
                             })>{label}{matches!(column, Column::Created | Column::Last).then(|| format!(" ({})", crate::format::zone()))}<span class="sort-mark" aria-hidden="true">{move || match state() { "descending" => "↓", "ascending" => "↑", _ => "" }}</span></button>
                         </th>}
                     }).collect_view()}
-                    <th scope="col">"Export"</th>
+                    <th scope="col">"Actions"</th>
                 </tr></thead>
                 <tbody>
-                    <For each=move || rows.get() key=|row| (row.session.id, row.stats.clone()) children=move |row| {
+                    <For each=move || rows.get() key=|row| (row.session.id, row.session.name.clone(), row.stats.clone()) children=move |row| {
                         let id = row.session.id;
+                        let name_for_edit = row.session.name.clone();
                         let s = row.stats.clone();
                         let num = move |f: fn(&SessionStats) -> String| s.as_ref().map(f).unwrap_or_else(|| "…".into());
                         view!{<tr class:current=move || recorder.session.get() == Some(id)>
-                            <td><button class="link-button" on:click=move |_| open(id)
-                                aria-current=move || (recorder.session.get() == Some(id)).then_some("true")>{row.session.name.clone()}</button>
-                                {move || (recorder.recording.get() == Some(id)).then(|| view!{<span class="tag live" title="The proxy is recording into this session">"Recording"</span>})}</td>
+                            <td>
+                                {move || if editing_id.get() == Some(id) {
+                                    view! {
+                                        <form class="inline-form" on:submit=move |ev| { ev.prevent_default(); save_rename(id); }>
+                                            <input type="text" maxlength="200" prop:value=move || editing_name.get()
+                                                on:input=move |ev| editing_name.set(event_target_value(&ev))/>
+                                            <button class="action" type="submit" disabled=move || busy_id.get() == Some(id)>"Save"</button>
+                                            <button class="button ghost" type="button" on:click=move |_| editing_id.set(None)>"Cancel"</button>
+                                        </form>
+                                    }.into_any()
+                                } else {
+                                    let display_name = name_for_edit.clone();
+                                    view! {
+                                        <button class="link-button" on:click=move |_| open(id)
+                                            aria-current=move || (recorder.session.get() == Some(id)).then_some("true")>{display_name}</button>
+                                        {move || (recorder.recording.get() == Some(id)).then(|| view!{<span class="tag live" title="The proxy is recording into this session">"Live"</span>})}
+                                    }.into_any()
+                                }}
+                            </td>
                             <td class="num mono">{format!("#{id}")}</td>
                             <td class="mono">{date_time(row.session.created_at_ms)}</td>
                             <td class="num mono">{num(|s| count(s.events))}</td>
@@ -181,9 +338,33 @@ pub fn Sessions(recorder: Recorder) -> impl IntoView {
                                 {num(|s| bounded(s.priced, s.usage_expected, dollars(s.cost_usd_micros)))}</td>
                             <td class="mono">{num(|s| s.last_event_ms.map(date_time).unwrap_or_else(|| "—".into()))}</td>
                             <td class="mono">
-                                <a class="button ghost" href=format!("/api/sessions/{id}/export?format=md") download=format!("blackbox-session-{id}.md")>"MD"</a>
-                                " "
-                                <a class="button ghost" href=format!("/api/sessions/{id}/export?format=json") download=format!("blackbox-session-{id}.json")>"JSON"</a>
+                                {move || {
+                                    let edit_label = row.session.name.clone();
+                                    let is_live = recorder.recording.get() == Some(id);
+                                    if confirm_delete.get() == Some(id) {
+                                        view! {
+                                            <button class="button danger-text" disabled=move || busy_id.get() == Some(id)
+                                                on:click=move |_| do_delete(id)>"Confirm delete"</button>
+                                            " "
+                                            <button class="button ghost" on:click=move |_| confirm_delete.set(None)>"Cancel"</button>
+                                        }.into_any()
+                                    } else {
+                                        view! {
+                                            <button class="button ghost" on:click=move |_| {
+                                                editing_name.set(edit_label.clone());
+                                                editing_id.set(Some(id));
+                                            }>"Rename"</button>
+                                            " "
+                                            <a class="button ghost" href=format!("/api/sessions/{id}/export?format=md") download=format!("blackbox-session-{id}.md")>"MD"</a>
+                                            " "
+                                            <a class="button ghost" href=format!("/api/sessions/{id}/export?format=json") download=format!("blackbox-session-{id}.json")>"JSON"</a>
+                                            " "
+                                            <button class="button ghost danger-text" disabled=is_live
+                                                title=if is_live { "Currently recording session cannot be deleted" } else { "Delete this session" }
+                                                on:click=move |_| confirm_delete.set(Some(id))>"Delete"</button>
+                                        }.into_any()
+                                    }
+                                }}
                             </td>
                         </tr>}
                     }/>

@@ -1107,3 +1107,101 @@ async fn over_the_storage_quota_bodies_become_placeholders_but_usage_and_checkpo
     assert_eq!(status.storage_quota_bytes, Some(1));
     assert_eq!(status.omitted_for_quota, 2);
 }
+
+#[tokio::test]
+async fn codex_websocket_probe_falls_back_without_recording_a_failed_request() {
+    let root = tempdir().unwrap();
+    let store = Store::open(root.path()).await.unwrap();
+    let (session, branch) = store.create_session("Codex").await.unwrap();
+    let mut servers = JoinSet::new();
+    let app = router(
+        store.clone(),
+        &branch,
+        Upstreams::default(),
+        ApiToken::new(TOKEN),
+    )
+    .unwrap();
+    let base = listen(app, &mut servers).await;
+    for route in ["codex", "codex-api"] {
+        let response = Client::new()
+            .get(format!("{base}/{route}/responses"))
+            .header(header::UPGRADE, "websocket")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
+    }
+    assert!(store.events(session.id).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn gemini_streams_usage_and_checkpoints_before_tool_dispatch() {
+    let root = tempdir().unwrap();
+    let store = Store::open(root.path()).await.unwrap();
+    let (session, branch) = store.create_session("gemini").await.unwrap();
+    let mut servers = JoinSet::new();
+    let gate = Arc::new(Notify::new());
+    let sent = gate.clone();
+    let upstream = Router::new().fallback(move |request: Request| {
+        let gate = sent.clone();
+        async move {
+            assert!(request.uri().path().ends_with(":streamGenerateContent"));
+            let body = async_stream::stream! {
+                yield Ok::<_, std::io::Error>(Bytes::from_static(b"data: {\"candidates\":[]}\n\n"));
+                gate.notified().await;
+                yield Ok(Bytes::from_static(b"data: {\"usageMetadata\":{\"promptTokenCount\":12,\"candidatesTokenCount\":3,\"thoughtsTokenCount\":2,\"cachedContentTokenCount\":4}}\n\n"));
+            };
+            Response::builder().header(header::CONTENT_TYPE,"text/event-stream").body(Body::from_stream(body)).unwrap()
+        }
+    });
+    let upstream = listen(upstream, &mut servers).await;
+    let proxy = blackbox_proxy::RecordingProxy::new(Upstreams::default())
+        .unwrap()
+        .with_gemini_upstreams(&upstream, &upstream)
+        .unwrap();
+    let app = proxy.router(store.clone(), &branch, ApiToken::new(TOKEN));
+    let base = listen(app, &mut servers).await;
+    let mut response = Client::new()
+        .post(format!(
+            "{base}/gemini/v1beta/models/gemini-test:streamGenerateContent?alt=sse"
+        ))
+        .json(&json!({"contents":[],"tools":[{"functionDeclarations":[{"name":"edit"}]}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let first = timeout(LIMIT, response.chunk())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(first, "data: {\"candidates\":[]}\n\n");
+    gate.notify_one();
+    response.bytes().await.unwrap();
+    let history = timeout(LIMIT, async {
+        loop {
+            let history = store.events(session.id).await.unwrap();
+            if history.len() == 3 {
+                break history;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(matches!(history[0].kind, EventKind::Snapshot));
+    assert!(matches!(&history[1].kind, EventKind::Request {provider,..} if provider == "gemini"));
+    assert!(
+        matches!(&history[2].kind, EventKind::Response {usage:Some(usage),..}
+        if usage.input_tokens == 12 && usage.output_tokens == 5 && usage.cache_read_tokens == Some(4))
+    );
+    assert!(history[1].snapshot_id.is_some());
+    let stats = store.usage_stats(Some(session.id)).await.unwrap();
+    assert_eq!(stats.total.usage_reported, 1);
+    assert!(
+        stats
+            .groups
+            .iter()
+            .any(|g| g.provider == "gemini" && g.model.as_deref() == Some("gemini-test"))
+    );
+}

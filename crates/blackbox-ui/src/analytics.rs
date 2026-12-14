@@ -54,6 +54,7 @@ pub fn bins<'a>(events: impl IntoIterator<Item = &'a Event>, max: usize) -> Vec<
         match &event.kind {
             EventKind::Request { .. } => bin.requests += 1,
             EventKind::Snapshot => bin.checkpoints += 1,
+            EventKind::Activity { .. } => {}
             EventKind::Response { usage, status, .. } => {
                 bin.responses += 1;
                 bin.failed += u64::from(*status >= 400);

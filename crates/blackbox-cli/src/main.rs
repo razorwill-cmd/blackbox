@@ -1,3 +1,5 @@
+mod agent_hooks;
+mod antigravity;
 mod assets;
 mod config;
 mod config_api;
@@ -26,6 +28,19 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Receive an Antigravity lifecycle hook. Intended for Antigravity itself.
+    #[command(hide = true)]
+    AntigravityHook,
+    /// Receive lifecycle metadata from an installed coding-agent hook.
+    #[command(hide = true)]
+    AgentHook {
+        #[arg(value_enum)]
+        agent: agent_hooks::Agent,
+    },
+    /// Install automatic activity hooks for Codex, Claude Code, Gemini CLI, and Antigravity.
+    ConnectAgents,
+    /// Connect Antigravity lifecycle hooks to running project dashboards.
+    ConnectAntigravity,
     /// Start the loopback recording proxy and history API.
     ///
     /// Settings come from these flags, then `.blackbox/config.toml`, then the
@@ -165,6 +180,33 @@ async fn main() -> Result<()> {
         .with_ansi(false)
         .init();
     match command {
+        Command::AntigravityHook => {
+            antigravity::hook().await;
+        }
+        Command::AgentHook { agent } => agent_hooks::hook(agent).await,
+        Command::ConnectAgents => {
+            let mut failures = 0;
+            for (name, result) in agent_hooks::install_all() {
+                match result {
+                    Ok(path) => println!("{name}: connected in {}", path.display()),
+                    Err(error) => {
+                        failures += 1;
+                        eprintln!("{name}: could not install hooks: {error:#}");
+                    }
+                }
+            }
+            println!(
+                "Codex requires hook review and trust in /hooks. Restart running agents to load new hooks."
+            );
+            if failures != 0 {
+                anyhow::bail!("{failures} agent integrations could not be installed");
+            }
+        }
+        Command::ConnectAntigravity => {
+            let path = antigravity::install()?;
+            println!("Antigravity hooks connected in {}", path.display());
+            println!("Restart Antigravity to load the hooks.");
+        }
         Command::Run { .. } => unreachable!("handled above"),
         Command::Runs {
             project,
@@ -232,6 +274,9 @@ async fn main() -> Result<()> {
             let settings = config::resolve(config::load(&project)?, flags.clone())?;
             let port = settings.port;
             let serving = recorder::serve(&project, flags, settings, port, "Proxy").await?;
+            if let Err(error) = antigravity::publish_dashboard(&project, serving.address.port()) {
+                tracing::warn!(%error, "could not publish dashboard port for agent hooks");
+            }
             tracing::info!(address = %serving.address, session_id = serving.session.id, "Blackbox proxy listening");
             // The link signs the browser in; keep it out of shared logs.
             println!("Dashboard: {}", serving.dashboard());

@@ -22,8 +22,9 @@ use axum::{
     routing::{get, post},
 };
 use blackbox_core::{
-    Branch, Event, GcResult, PrivacyStatus, RecorderStatus, RestorePreview, RunRecord, Session,
-    SessionStats, SnapshotDiff, SnapshotManifest, SnapshotRecord, StorageStats, UsageStats,
+    Branch, Event, EventKind, GcResult, PrivacyStatus, RecorderStatus, RestorePreview, RunRecord,
+    Session, SessionStats, SnapshotDiff, SnapshotManifest, SnapshotRecord, StorageStats,
+    UsageStats,
 };
 use blackbox_store::Store;
 
@@ -54,11 +55,168 @@ pub fn routes(store: Store, token: ApiToken) -> Router {
             token.clone(),
             crate::auth::require,
         ))
-        .with_state(store);
+        .with_state(store.clone());
     let login = Router::new()
         .route("/auth", get(crate::auth::login))
-        .with_state(token);
-    api.merge(login).layer(middleware::from_fn(check_origin))
+        .with_state(token.clone());
+    let activity = Router::new()
+        .route("/api/integrations/antigravity", post(antigravity_activity))
+        .route("/api/integrations/agent-activity", post(agent_activity))
+        .route_layer(middleware::from_fn_with_state(
+            token.clone(),
+            crate::auth::require,
+        ))
+        .with_state(ActivityState {
+            store: store.clone(),
+            lock: Default::default(),
+        });
+    api.merge(activity)
+        .merge(login)
+        .layer(middleware::from_fn(check_origin))
+}
+
+#[derive(Clone)]
+struct ActivityState {
+    store: Store,
+    lock: std::sync::Arc<tokio::sync::Mutex<()>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AntigravityActivity {
+    conversation_id: String,
+    event: String,
+    model: Option<String>,
+    tool: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AgentActivity {
+    app: String,
+    conversation_id: String,
+    event: String,
+    model: Option<String>,
+    tool: Option<String>,
+}
+
+async fn antigravity_activity(
+    State(state): State<ActivityState>,
+    Json(input): Json<AntigravityActivity>,
+) -> Result<StatusCode, ApiError> {
+    record_activity(
+        state,
+        AgentActivity {
+            app: "Antigravity".into(),
+            conversation_id: input.conversation_id,
+            event: input.event,
+            model: input.model,
+            tool: input.tool,
+        },
+    )
+    .await
+}
+
+async fn agent_activity(
+    State(state): State<ActivityState>,
+    Json(input): Json<AgentActivity>,
+) -> Result<StatusCode, ApiError> {
+    record_activity(state, input).await
+}
+
+async fn record_activity(
+    state: ActivityState,
+    input: AgentActivity,
+) -> Result<StatusCode, ApiError> {
+    let valid_event = match input.app.as_str() {
+        "Antigravity" => matches!(
+            input.event.as_str(),
+            "SessionStart"
+                | "PreInvocation"
+                | "PostInvocation"
+                | "PreToolUse"
+                | "PostToolUse"
+                | "Stop"
+        ),
+        "Codex" => matches!(
+            input.event.as_str(),
+            "SessionStart"
+                | "UserPromptSubmit"
+                | "PostToolUse"
+                | "PostModelRequest"
+                | "Stop"
+                | "SessionEnd"
+        ),
+        "Claude Code" => matches!(
+            input.event.as_str(),
+            "SessionStart"
+                | "UserPromptSubmit"
+                | "PostToolUse"
+                | "PostToolUseFailure"
+                | "Stop"
+                | "SessionEnd"
+        ),
+        "Gemini CLI" => matches!(
+            input.event.as_str(),
+            "SessionStart" | "BeforeAgent" | "AfterAgent" | "AfterTool" | "SessionEnd"
+        ),
+        _ => false,
+    };
+    if input.conversation_id.is_empty()
+        || input.conversation_id.len() > 128
+        || !input
+            .conversation_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        || !valid_event
+        || input.model.as_ref().is_some_and(|s| s.len() > 200)
+        || input.tool.as_ref().is_some_and(|s| s.len() > 200)
+    {
+        return Err(ApiError::Client(
+            StatusCode::BAD_REQUEST,
+            "invalid agent activity",
+        ));
+    }
+    // Serialize lookup and creation so concurrent hooks for one conversation
+    // cannot create duplicate sessions on this dashboard.
+    let _guard = state.lock.lock().await;
+    let name = format!("Run · {} · {}", input.app, input.conversation_id);
+    let existing = state
+        .store
+        .sessions()
+        .await?
+        .into_iter()
+        .find(|s| s.name == name);
+    let (session, branch) = if let Some(session) = existing {
+        let branch = state
+            .store
+            .branches(session.id)
+            .await?
+            .into_iter()
+            .find(|b| b.name == "main")
+            .ok_or(ApiError::Client(
+                StatusCode::CONFLICT,
+                "agent session has no main branch",
+            ))?;
+        (session, branch)
+    } else {
+        state.store.create_session(&name).await?
+    };
+    state
+        .store
+        .log_event(
+            session.id,
+            branch.id,
+            EventKind::Activity {
+                app: input.app,
+                event: input.event,
+                model: input.model,
+                tool: input.tool,
+            },
+            None,
+        )
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// What `/api/recorder` reports besides the live budget figures.

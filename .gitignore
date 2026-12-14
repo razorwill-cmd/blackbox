@@ -1,3 +1,4 @@
 /target/
 .blackbox/
+.codex/
 /crates/blackbox-ui/dist/

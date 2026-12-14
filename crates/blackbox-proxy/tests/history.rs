@@ -289,6 +289,65 @@ async fn next_message(socket: &mut Socket) -> WsMessage {
 }
 
 #[tokio::test]
+async fn antigravity_activity_is_authenticated_and_streamed_to_the_dashboard() {
+    let app = App::new().await;
+    let url = format!("{}/api/integrations/antigravity", app.url);
+    let body = json!({"conversation_id":"conv-test", "event":"PostToolUse", "model":"gemini-test", "tool":"edit_file"});
+    assert_eq!(
+        Client::new()
+            .post(&url)
+            .json(&body)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let (mut socket, _) = connect_async(signed(&format!(
+        "{}/ws",
+        app.url.replace("http://", "ws://")
+    )))
+    .await
+    .unwrap();
+    assert_eq!(
+        app.client
+            .post(&url)
+            .json(&body)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    let WsMessage::SessionCreated(session) = next_message(&mut socket).await else {
+        panic!("missing agent session")
+    };
+    assert_eq!(session.name, "Run · Antigravity · conv-test");
+    assert!(matches!(
+        next_message(&mut socket).await,
+        WsMessage::BranchCreated(_)
+    ));
+    let WsMessage::EventLogged(event) = next_message(&mut socket).await else {
+        panic!("missing activity")
+    };
+    assert_eq!(event.session_id, session.id);
+    assert!(
+        matches!(event.kind, EventKind::Activity { app, event, model: Some(model), tool: Some(tool) }
+        if app == "Antigravity" && event == "PostToolUse" && model == "gemini-test" && tool == "edit_file")
+    );
+    assert_eq!(
+        app.client
+            .post(&url)
+            .json(&json!({"conversation_id":"conv-test", "event":"unknown"}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+}
+
+#[tokio::test]
 async fn connected_clients_receive_committed_provider_and_checkpoint_events() {
     let app = App::new().await;
     let ws_url = format!("{}/ws", app.url.replace("http://", "ws://"));

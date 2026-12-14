@@ -263,10 +263,13 @@ impl Recorder {
         match message {
             WsMessage::SessionCreated(s) => {
                 let id = s.id;
+                // A new agent run is a new flow, even when this dashboard
+                // is serving a different recorder session for the project.
+                let follow_run = s.name.starts_with("Run · ");
                 self.sessions.update(|map| {
                     map.insert(id, s);
                 });
-                if self.session.get_untracked().is_none() {
+                if self.session.get_untracked().is_none() || follow_run {
                     self.select_session(id);
                 }
             }
@@ -276,7 +279,17 @@ impl Recorder {
                     map.insert(id, b);
                 });
             }
-            WsMessage::EventLogged(e) => self.insert(e),
+            WsMessage::EventLogged(e) => {
+                // A resumed agent conversation is also a new active
+                // flow, even if its session existed before this dashboard.
+                if matches!(&e.kind, blackbox_core::EventKind::Activity { event, .. }
+                    if matches!(event.as_str(), "PreInvocation" | "SessionStart" | "UserPromptSubmit" | "BeforeAgent"))
+                    && Some(e.session_id) != self.session.get_untracked()
+                {
+                    self.select_session(e.session_id);
+                }
+                self.insert(e);
+            }
             _ => {}
         }
     }

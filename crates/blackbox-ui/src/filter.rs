@@ -70,11 +70,14 @@ fn request<'a>(e: &'a Event, events: &'a BTreeMap<i64, Arc<Event>>) -> Option<&'
     match &e.kind {
         EventKind::Request { .. } => Some(e),
         EventKind::Response { request_id, .. } => events.get(request_id).map(Arc::as_ref),
-        EventKind::Snapshot => None,
+        EventKind::Snapshot | EventKind::Activity { .. } => None,
     }
 }
 
 pub fn provider<'a>(e: &'a Event, events: &'a BTreeMap<i64, Arc<Event>>) -> Option<&'a str> {
+    if let EventKind::Activity { app, .. } = &e.kind {
+        return Some(app);
+    }
     match &request(e, events)?.kind {
         EventKind::Request { provider, .. } => Some(provider),
         _ => None,
@@ -86,6 +89,7 @@ pub fn model<'a>(e: &'a Event, events: &'a BTreeMap<i64, Arc<Event>>) -> Option<
         EventKind::Request { body, .. } | EventKind::Response { body, .. } => {
             body.get("model").and_then(|m| m.as_str())
         }
+        EventKind::Activity { model, .. } => model.as_deref(),
         EventKind::Snapshot => None,
     };
     from(e).or_else(|| request(e, events).and_then(from))
@@ -96,7 +100,7 @@ pub fn incomplete(e: &Event) -> bool {
         EventKind::Request { body, .. } | EventKind::Response { body, .. } => {
             body.get("omitted").is_some_and(|v| v.is_string())
         }
-        EventKind::Snapshot => false,
+        EventKind::Snapshot | EventKind::Activity { .. } => false,
     };
     omitted || e.http.as_ref().is_some_and(|h| !h.complete)
 }
@@ -135,6 +139,7 @@ impl Criteria {
             EventKind::Request { .. } => "request",
             EventKind::Response { .. } => "response",
             EventKind::Snapshot => "checkpoint",
+            EventKind::Activity { .. } => "activity",
         };
         let mut haystack = format!("#{} {kind}", e.id);
         for part in [provider(e, events), model(e, events)]

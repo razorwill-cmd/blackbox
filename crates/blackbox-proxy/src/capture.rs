@@ -268,12 +268,21 @@ impl Collected {
         }
         let total = self.total;
         let deadline = Instant::now() + budget::FINALIZE_WAIT;
-        let mut held = std::mem::take(&mut self.pending_reservation);
-        // Room to load the spooled part back into memory.
-        let load = self.total.saturating_sub(held.bytes());
-        match budget.reserve_until(load, held.bytes(), deadline).await {
-            Some(more) => held.merge(more),
-            None => {
+        let pending_held = std::mem::take(&mut self.pending_reservation);
+        // Loading the spool allocates a complete new buffer while the pending
+        // tail is still alive. Reserve for both buffers until the copy is done.
+        let has_spool = self.spool.is_some();
+        let load = if has_spool { self.total } else { 0 };
+        let more = if load.saturating_add(pending_held.bytes()) > budget.stats().budget_bytes {
+            None
+        } else {
+            budget
+                .reserve_until(load, pending_held.bytes(), deadline)
+                .await
+        };
+        let load_held = match more {
+            Some(more) if more.bytes() == load => more,
+            _ => {
                 budget.note_omitted_budget();
                 return Ok(Recorded::bare(
                     Omission::Budget.placeholder(self.total),
@@ -281,21 +290,34 @@ impl Collected {
                     self.total,
                 ));
             }
-        }
+        };
         let (bytes, http) = tokio::task::spawn_blocking(move || {
             let bytes = match self.spool {
                 None => self.pending,
                 Some(mut file) => {
                     file.rewind()?;
-                    let mut bytes = Vec::with_capacity(self.total as usize);
-                    file.read_to_end(&mut bytes)?;
-                    bytes.extend(self.pending);
+                    let mut bytes = vec![0; self.total as usize];
+                    let spool_len =
+                        bytes.len().checked_sub(self.pending.len()).ok_or_else(|| {
+                            std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                "capture tail exceeds total",
+                            )
+                        })?;
+                    file.read_exact(&mut bytes[..spool_len])?;
+                    bytes[spool_len..].copy_from_slice(&self.pending);
                     bytes
                 }
             };
             Ok::<_, Error>((Bytes::from(bytes), http))
         })
         .await??;
+        let held = if has_spool {
+            drop(pending_held);
+            load_held
+        } else {
+            pending_held
+        };
         let (inspection, parsed) =
             inspect_within(bytes, &http, provider, budget, held.bytes(), deadline).await?;
         // The loaded wire bytes are freed now; the parsed value lives on.
@@ -431,7 +453,10 @@ pub(super) fn inspect(
         .content_type
         .as_deref()
         .and_then(|s| s.split(';').next())
-        .is_some_and(|s| s.trim().eq_ignore_ascii_case("text/event-stream"));
+        .is_some_and(|s| s.trim().eq_ignore_ascii_case("text/event-stream"))
+        || (http.content_type.is_none()
+            && provider.is_some()
+            && (decoded.starts_with(b"event: ") || decoded.starts_with(b"data: ")));
     if !sse && let Ok(body) = serde_json::from_slice(&decoded) {
         let usage = provider.and_then(|p| usage::from_json(p, &body));
         return Inspection {
@@ -605,6 +630,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn spooled_capture_requires_room_for_the_full_buffer_and_pending_tail() {
+        let budget = Budget::new(128);
+        let mut spool = tempfile::tempfile().unwrap();
+        spool.write_all(&[b'a'; 80]).unwrap();
+        let capture = Collected {
+            spool: Some(spool),
+            pending: vec![b'b'; 40],
+            pending_reservation: budget.try_reserve(40).unwrap(),
+            total: 120,
+            end: true,
+            failed: false,
+            omission: None,
+            expected: None,
+        };
+
+        // The 120-byte output and the 40-byte tail overlap. Although the
+        // wire body fits, the actual allocation cannot fit in this budget.
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            capture.record(http(None), None, &budget),
+        )
+        .await
+        .expect("an impossible reservation must not wait")
+        .unwrap();
+        assert!(
+            result.body["omitted"]
+                .as_str()
+                .unwrap()
+                .contains("memory budget")
+        );
+        assert_eq!(result.body["bytes"], 120);
+        assert_eq!(budget.stats().omitted_for_budget, 1);
+        assert_eq!(budget.stats().reserved_bytes, 0);
+    }
+
+    #[tokio::test]
     async fn a_full_budget_drops_the_copy_not_the_traffic_and_frees_everything() {
         let budget = Budget::new(4 * 1024 * 1024);
         let chunk = Bytes::from(vec![b'b'; 1024 * 1024]);
@@ -650,5 +711,48 @@ mod tests {
                 .unwrap();
         assert!(!starved.json);
         assert_eq!(tiny.stats().omitted_for_budget, 1);
+    }
+}
+
+#[cfg(test)]
+mod codex_tests {
+    use super::*;
+
+    #[test]
+    fn detects_codex_sse_when_the_content_type_is_missing() {
+        let metadata = HttpMetadata {
+            method: "POST".into(),
+            path_and_query: "/responses".into(),
+            content_type: None,
+            content_encoding: None,
+            complete: true,
+        };
+        let wire = b"event: response.completed\ndata: {\"response\":{\"model\":\"gpt-6.1-terra\",\"service_tier\":\"default\",\"usage\":{\"input_tokens\":1000,\"input_tokens_details\":{\"cached_tokens\":200},\"output_tokens\":100}}}\n\n";
+        let response = inspect(wire, &metadata, Some(Provider::Codex), DECODED_LIMIT);
+        let usage = response.usage.unwrap();
+        assert_eq!(usage.input_tokens, 1000);
+        assert_eq!(usage.output_tokens, 100);
+        assert_eq!(usage.cache_read_tokens, Some(200));
+        assert_eq!(usage.cost_usd_micros, Some(1310));
+    }
+
+    #[test]
+    fn codex_estimates_only_known_prices_and_standard_tier() {
+        for (model, tier, cached, expected) in [
+            ("gpt-6.1-terra", "default", Some(200), Some(1310)),
+            ("gpt-6.1-terra", "priority", Some(200), None),
+            ("unknown", "default", Some(200), None),
+            ("gpt-6.1-terra", "default", None, None),
+        ] {
+            let response = serde_json::json!({
+                "response": {
+                    "model": model, "service_tier": tier,
+                    "usage": {"input_tokens": 1000, "output_tokens": 100,
+                              "input_tokens_details": {"cached_tokens": cached}}
+                }
+            });
+            let usage = usage::from_json(Provider::Codex, &response).unwrap();
+            assert_eq!(usage.cost_usd_micros, expected);
+        }
     }
 }

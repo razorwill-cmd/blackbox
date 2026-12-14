@@ -79,11 +79,12 @@ pub fn Tabs(recorder: Recorder) -> impl IntoView {
                     Tab::Overview => overview(recorder, &e).into_any(),
                     Tab::Request => match request_of(recorder, &e) {
                         Some(r) => view!{<Body event=r.id body=body_of(&r) name="request"/>}.into_any(),
-                        None => quiet("Checkpoints have no request.").into_any(),
+                        None => quiet("This event has no recorded request.").into_any(),
                     },
                     Tab::Response => match response_of(recorder, &e) {
                         Some(r) => view!{<Body event=r.id body=body_of(&r) name="response"/>}.into_any(),
                         None if matches!(e.kind, EventKind::Snapshot) => quiet("Checkpoints have no response.").into_any(),
+                        None if matches!(e.kind, EventKind::Activity { .. }) => quiet("Activity hooks do not record model responses.").into_any(),
                         None => quiet("No response was recorded for this request. The connection may have failed, or it is still open.").into_any(),
                     },
                     Tab::Json => {
@@ -105,7 +106,7 @@ fn quiet(text: &'static str) -> impl IntoView {
 fn body_of(e: &Event) -> Arc<Value> {
     Arc::new(match &e.kind {
         EventKind::Request { body, .. } | EventKind::Response { body, .. } => body.clone(),
-        EventKind::Snapshot => Value::Null,
+        EventKind::Snapshot | EventKind::Activity { .. } => Value::Null,
     })
 }
 
@@ -115,7 +116,7 @@ fn request_of(recorder: Recorder, e: &Arc<Event>) -> Option<Arc<Event>> {
         EventKind::Response { request_id, .. } => {
             recorder.events.with(|map| map.get(request_id).cloned())
         }
-        EventKind::Snapshot => None,
+        EventKind::Snapshot | EventKind::Activity { .. } => None,
     }
 }
 
@@ -128,7 +129,7 @@ fn response_of(recorder: Recorder, e: &Arc<Event>) -> Option<Arc<Event>> {
                 .find(|r| matches!(r.kind, EventKind::Response { request_id, .. } if request_id == e.id))
                 .cloned()
         }),
-        EventKind::Snapshot => None,
+        EventKind::Snapshot | EventKind::Activity { .. } => None,
     }
 }
 
@@ -146,6 +147,12 @@ fn overview(recorder: Recorder, e: &Arc<Event>) -> impl IntoView {
             status, request_id, ..
         } => format!("HTTP {status} · request #{request_id}"),
         EventKind::Snapshot => "Workspace snapshot".into(),
+        EventKind::Activity {
+            app, event, tool, ..
+        } => match tool {
+            Some(tool) => format!("{app} · {event} · {tool}"),
+            None => format!("{app} · {event}"),
+        },
     };
     let model = recorder
         .events
@@ -224,6 +231,7 @@ fn metadata(recorder: Recorder, e: &Arc<Event>) -> impl IntoView {
         EventKind::Request { .. } => "request",
         EventKind::Response { .. } => "response",
         EventKind::Snapshot => "snapshot",
+        EventKind::Activity { .. } => "activity",
     };
     let snapshot = e.snapshot_id.clone();
     view! {

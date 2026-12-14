@@ -16,6 +16,7 @@ struct Counts {
     cache_creation_1h: u64,
     model: Option<String>,
     fast: bool,
+    codex_tier: Option<String>,
 }
 
 impl Counts {
@@ -24,11 +25,15 @@ impl Counts {
         if let Some(model) = event
             .get("model")
             .or_else(|| event.pointer("/message/model"))
+            .or_else(|| event.pointer("/response/model"))
             .and_then(Value::as_str)
         {
             self.model = Some(model.to_owned());
         }
         let usage = match provider {
+            Provider::Gemini | Provider::GeminiCodeAssist => event
+                .get("usageMetadata")
+                .or_else(|| event.pointer("/response/usageMetadata")),
             Provider::Llama => {
                 self.input = event
                     .get("tokens_evaluated")
@@ -43,7 +48,7 @@ impl Counts {
                     .or_else(|| event.pointer("/response/usage"))
                     .or_else(|| event.get("usage"))
             }
-            Provider::OpenAi => event
+            Provider::OpenAi | Provider::Codex | Provider::CodexApi => event
                 .pointer("/response/usage")
                 .or_else(|| event.get("usage")),
             Provider::Anthropic => event
@@ -51,6 +56,33 @@ impl Counts {
                 .or_else(|| event.get("usage")),
         };
         let Some(usage) = usage else { return };
+        if matches!(provider, Provider::Gemini | Provider::GeminiCodeAssist) {
+            let count = |name: &str| usage.get(name).and_then(Value::as_u64);
+            self.input = count("promptTokenCount")
+                .and_then(|value| value.checked_add(count("toolUsePromptTokenCount").unwrap_or(0)))
+                .or(self.input);
+            self.output = count("candidatesTokenCount")
+                .and_then(|value| value.checked_add(count("thoughtsTokenCount").unwrap_or(0)))
+                .or_else(|| {
+                    count("totalTokenCount")
+                        .zip(self.input)
+                        .and_then(|(total, input)| total.checked_sub(input))
+                })
+                .or(self.output);
+            self.cache_read = count("cachedContentTokenCount").or(self.cache_read);
+            return;
+        }
+        if matches!(provider, Provider::Codex | Provider::CodexApi) {
+            self.codex_tier = event
+                .pointer("/response/service_tier")
+                .or_else(|| event.get("service_tier"))
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            self.cache_creation = usage
+                .pointer("/input_tokens_details/cache_write_tokens")
+                .and_then(Value::as_u64)
+                .or(self.cache_creation);
+        }
         let count = |name: &str| usage.get(name).and_then(Value::as_u64);
         // Anthropic's message_delta fields are cumulative and may omit input.
         self.input = count("input_tokens")
@@ -85,8 +117,23 @@ impl Counts {
         match self.provider? {
             // Local inference has no API bill.
             Provider::Llama => Some(0),
+            Provider::Gemini | Provider::GeminiCodeAssist => None,
             // OpenAI-compatible upstreams have no price table here.
             Provider::OpenAi => None,
+            // An API-equivalent estimate, not a ChatGPT subscription charge.
+            // https://openai.com/index/introducing-gpt-6-1-terra/
+            Provider::Codex | Provider::CodexApi => {
+                if self.model.as_deref()? != "gpt-6.1-terra"
+                    || self.codex_tier.as_deref() != Some("default")
+                    || self.cache_creation.unwrap_or(0) != 0
+                    || input > 272_000
+                {
+                    return None;
+                }
+                let cached = self.cache_read?;
+                let uncached = input.checked_sub(cached)?;
+                Some((uncached as f64 + cached as f64 * 0.05 + output as f64 * 5.0).round() as u64)
+            }
             Provider::Anthropic => {
                 let creation = self.cache_creation.unwrap_or(0);
                 let write_1h = self.cache_creation_1h.min(creation);
@@ -108,7 +155,16 @@ impl Counts {
     fn finish(self) -> Option<TokenUsage> {
         let (input, output) = (self.input?, self.output?);
         // OpenAI's cached tokens are already inside its input count.
-        let separate = !matches!(self.provider, Some(Provider::OpenAi));
+        let separate = !matches!(
+            self.provider,
+            Some(
+                Provider::OpenAi
+                    | Provider::Codex
+                    | Provider::CodexApi
+                    | Provider::Gemini
+                    | Provider::GeminiCodeAssist
+            )
+        );
         let extra = if separate {
             self.cache_read
                 .unwrap_or(0)
@@ -128,7 +184,13 @@ impl Counts {
 
 pub(crate) fn from_json(provider: Provider, value: &Value) -> Option<TokenUsage> {
     let mut counts = Counts::default();
-    counts.observe(provider, value);
+    if let Some(items) = value.as_array() {
+        for item in items {
+            counts.observe(provider, item);
+        }
+    } else {
+        counts.observe(provider, value);
+    }
     counts.finish()
 }
 
@@ -161,6 +223,16 @@ pub(crate) fn from_sse(provider: Provider, text: &str) -> Option<TokenUsage> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gemini_code_assist_reports_usage_and_cache_without_guessing_a_cost() {
+        let text = "data: {\"response\":{\"usageMetadata\":{\"promptTokenCount\":10,\"toolUsePromptTokenCount\":2,\"candidatesTokenCount\":3,\"thoughtsTokenCount\":1,\"cachedContentTokenCount\":4}}}\n\n";
+        let usage = from_sse(Provider::GeminiCodeAssist, text).unwrap();
+        assert_eq!(usage.input_tokens, 12);
+        assert_eq!(usage.output_tokens, 4);
+        assert_eq!(usage.cache_read_tokens, Some(4));
+        assert_eq!(usage.cost_usd_micros, None);
+    }
 
     #[test]
     fn responses_completed_carries_nested_usage() {

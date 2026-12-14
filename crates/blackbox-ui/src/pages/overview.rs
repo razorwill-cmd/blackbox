@@ -172,6 +172,7 @@ pub fn Overview(recorder: Recorder) -> impl IntoView {
                 match &e.kind {
                     EventKind::Request { .. } => t.requests += 1,
                     EventKind::Snapshot => t.checkpoints += 1,
+                    EventKind::Activity { .. } => {}
                     EventKind::Response { usage, status, .. } => {
                         t.responses += 1;
                         if *status >= 400 {
@@ -336,7 +337,7 @@ fn body_omitted(kind: &EventKind) -> bool {
         EventKind::Request { body, .. } | EventKind::Response { body, .. } => {
             body.get("omitted").is_some_and(|v| v.is_string())
         }
-        EventKind::Snapshot => false,
+        EventKind::Snapshot | EventKind::Activity { .. } => false,
     }
 }
 

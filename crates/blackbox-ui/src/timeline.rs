@@ -411,7 +411,7 @@ fn Graph(recorder: Recorder, zoom: RwSignal<f64>) -> impl IntoView {
             </div>
         </div>
     </div>
-    <div class="legend"><span><i class="req"></i>"Request"</span><span><i class="res"></i>"Response"</span><span><i class="snap"></i>"Checkpoint"</span>
+    <div class="legend"><span><i class="req"></i>"Request"</span><span><i class="res"></i>"Response"</span><span><i class="snap"></i>"Checkpoint"</span><span><i class="agent"></i>"Agent activity"</span>
         <small>{move || if recorder.visible.with(Vec::is_empty) { if recorder.loading.get() { "Loading…".to_owned() } else { "No matching events".to_owned() } } else { format!("{} · ← → to step", crate::format::zone()) }}</small>
     </div>}
 }

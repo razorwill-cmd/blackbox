@@ -55,6 +55,13 @@ pub enum EventKind {
         body: Value,
         usage: Option<TokenUsage>,
     },
+    /// Lifecycle metadata reported by an agent integration, not model traffic.
+    Activity {
+        app: String,
+        event: String,
+        model: Option<String>,
+        tool: Option<String>,
+    },
     Snapshot,
 }
 
@@ -158,15 +165,17 @@ pub fn expects_usage(method: &str, path_and_query: &str, status: u16) -> bool {
     let path = path.trim_end_matches('/');
     method == "POST"
         && (200..300).contains(&status)
-        && [
-            "/chat/completions",
-            "/responses",
-            "/messages",
-            "/completions",
-            "/completion",
-        ]
-        .iter()
-        .any(|suffix| path.ends_with(suffix))
+        && (path.ends_with(":generateContent")
+            || path.ends_with(":streamGenerateContent")
+            || [
+                "/chat/completions",
+                "/responses",
+                "/messages",
+                "/completions",
+                "/completion",
+            ]
+            .iter()
+            .any(|suffix| path.ends_with(suffix)))
 }
 
 /// Totals for one recording session, computed by the store without
@@ -623,5 +632,20 @@ mod tests {
         let encoded = serde_json::to_value(&diff).unwrap();
         assert_eq!(encoded["after"]["type"], "directory");
         assert_eq!(serde_json::from_value::<FileDiff>(encoded).unwrap(), diff);
+    }
+
+    #[test]
+    fn gemini_generation_responses_expect_usage() {
+        assert!(expects_usage(
+            "POST",
+            "/v1beta/models/gemini-test:streamGenerateContent?alt=sse",
+            200
+        ));
+        assert!(expects_usage("POST", "/v1internal:generateContent", 200));
+        assert!(!expects_usage(
+            "POST",
+            "/v1beta/models/gemini-test:countTokens",
+            200
+        ));
     }
 }

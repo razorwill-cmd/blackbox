@@ -68,6 +68,10 @@ pub enum Error {
 #[derive(Clone, Copy)]
 enum Provider {
     OpenAi,
+    Codex,
+    CodexApi,
+    Gemini,
+    GeminiCodeAssist,
     Anthropic,
     Llama,
 }
@@ -76,6 +80,10 @@ impl Provider {
     fn name(self) -> &'static str {
         match self {
             Self::OpenAi => "openai",
+            Self::Codex => "codex",
+            Self::CodexApi => "codex-api",
+            Self::Gemini => "gemini",
+            Self::GeminiCodeAssist => "gemini-code-assist",
             Self::Anthropic => "anthropic",
             Self::Llama => "llama",
         }
@@ -112,7 +120,7 @@ pub fn router(
 /// A configured proxy and the background recording tasks it owns.
 pub struct RecordingProxy {
     client: Client,
-    origins: [(Provider, Url); 3],
+    origins: [(Provider, Url); 7],
     recordings: TaskTracker,
     finalizing: Arc<Semaphore>,
     budget: Budget,
@@ -160,6 +168,19 @@ impl RecordingProxy {
         }
         let origins = [
             origin(Provider::OpenAi, upstreams.openai)?,
+            origin(Provider::Codex, "https://chatgpt.com/backend-api/codex")?,
+            origin(
+                Provider::Gemini,
+                "https://generativelanguage.googleapis.com",
+            )?,
+            origin(
+                Provider::GeminiCodeAssist,
+                "https://cloudcode-pa.googleapis.com",
+            )?,
+            origin(
+                Provider::CodexApi,
+                &format!("{}/v1", upstreams.openai.trim_end_matches('/')),
+            )?,
             origin(Provider::Anthropic, upstreams.anthropic)?,
             origin(Provider::Llama, upstreams.llama)?,
         ];
@@ -181,6 +202,26 @@ impl RecordingProxy {
             executable: None,
             quota: None,
         })
+    }
+
+    /// Override the two Gemini origins, for a compatible gateway or test server.
+    pub fn with_gemini_upstreams(mut self, api: &str, code_assist: &str) -> Result<Self, Error> {
+        for (provider, base) in [
+            (Provider::Gemini, api),
+            (Provider::GeminiCodeAssist, code_assist),
+        ] {
+            if !valid_upstream(base) {
+                return Err(Error::Upstream(provider.name()));
+            }
+            let url = Url::parse(base).map_err(|_| Error::Upstream(provider.name()))?;
+            let entry = self
+                .origins
+                .iter_mut()
+                .find(|(p, _)| p.name() == provider.name())
+                .expect("Gemini route is initialized");
+            entry.1 = url;
+        }
+        Ok(self)
     }
 
     /// Bound what recording may hold in memory across all exchanges, in bytes.
@@ -529,6 +570,9 @@ impl Proxy {
 
 fn generation_endpoint(path: &str) -> bool {
     let path = path.trim_end_matches('/');
+    if path.ends_with(":generateContent") || path.ends_with(":streamGenerateContent") {
+        return true;
+    }
     [
         "/chat/completions",
         "/responses",
@@ -544,6 +588,9 @@ fn tools_enabled(request: &Value) -> bool {
     // Parsed JSON that is not an object is not a request we understand.
     if !request.is_object() {
         return true;
+    }
+    if let Some(inner) = request.get("request") {
+        return tools_enabled(inner);
     }
     let choice = request
         .get("tool_choice")
@@ -570,6 +617,26 @@ fn tools_enabled(request: &Value) -> bool {
 async fn forward(State(proxy): State<Proxy>, request: Request) -> Response {
     let (parts, body) = request.into_parts();
     let path = parts.uri.path_and_query().map_or("/", |v| v.as_str());
+    if matches!(
+        proxy.provider,
+        Provider::Gemini | Provider::GeminiCodeAssist
+    ) && parts.method == Method::GET
+        && parts.uri.path() == "/__blackbox_health"
+    {
+        return StatusCode::NO_CONTENT.into_response();
+    }
+    // Codex falls back to streamed HTTP when its optional WebSocket transport
+    // is unavailable. This probe carries no model traffic to record.
+    if matches!(proxy.provider, Provider::Codex | Provider::CodexApi)
+        && parts.method == Method::GET
+        && parts.uri.path().trim_end_matches('/') == "/responses"
+        && parts
+            .headers
+            .get(header::UPGRADE)
+            .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"websocket"))
+    {
+        return StatusCode::METHOD_NOT_ALLOWED.into_response();
+    }
     let mut headers = end_to_end(parts.headers);
     headers.remove(header::HOST);
     // Blackbox's own credentials are for this machine, never for a provider.
@@ -735,6 +802,20 @@ async fn forward(State(proxy): State<Proxy>, request: Request) -> Response {
 #[cfg(test)]
 mod upload_tests {
     use super::*;
+
+    #[test]
+    fn gemini_requests_identify_tool_enabled_generation() {
+        assert!(generation_endpoint("/v1internal:streamGenerateContent"));
+        assert!(generation_endpoint(
+            "/v1beta/models/gemini-test:generateContent"
+        ));
+        assert!(!generation_endpoint(
+            "/v1beta/models/gemini-test:countTokens"
+        ));
+        assert!(tools_enabled(&serde_json::json!({
+            "request": {"tools":[{"functionDeclarations":[{"name":"edit"}]}]}
+        })));
+    }
 
     fn chunks(n: usize, size: usize) -> impl futures_util::Stream<Item = Result<Bytes, ()>> {
         stream::iter((0..n).map(move |_| Ok(Bytes::from(vec![7u8; size]))))

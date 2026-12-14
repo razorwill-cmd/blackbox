@@ -14,6 +14,7 @@ pub fn event_type(event: &Event) -> &'static str {
     match event.kind {
         EventKind::Request { .. } => "Request",
         EventKind::Response { .. } => "Response",
+        EventKind::Activity { .. } => "Activity",
         EventKind::Snapshot => "Checkpoint",
     }
 }
@@ -91,6 +92,12 @@ pub fn summary(event: &Event) -> String {
             format!("HTTP {status} · answers #{request_id}")
         }
         EventKind::Snapshot => "Workspace checkpoint".into(),
+        EventKind::Activity {
+            app, event, tool, ..
+        } => match tool {
+            Some(tool) => format!("{app} · {event} · {tool}"),
+            None => format!("{app} · {event}"),
+        },
     }
 }
 

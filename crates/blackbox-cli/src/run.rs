@@ -27,6 +27,10 @@ pub enum Agent {
     Generic,
     /// Claude Code: its Anthropic traffic is sent through the recorder.
     Claude,
+    /// Codex: its OpenAI or ChatGPT traffic is sent through the recorder.
+    Codex,
+    /// Gemini CLI: its Gemini API or Google sign-in traffic is recorded.
+    Gemini,
 }
 
 impl Agent {
@@ -34,6 +38,8 @@ impl Agent {
         match self {
             Self::Generic => "generic",
             Self::Claude => "claude",
+            Self::Codex => "codex",
+            Self::Gemini => "gemini",
         }
     }
 }
@@ -119,7 +125,92 @@ pub async fn run(args: RunArgs) -> Result<i32> {
     log_to_file(&project);
     let (session_id, branch_id) = target.session_branch();
 
-    let (environment, capabilities) = plan(agent, &target);
+    let (mut environment, mut capabilities) = plan(agent, &target);
+    let codex_base = if agent == Agent::Codex {
+        let route = codex_route(&program, arguments).await?;
+        let base = format!("http://127.0.0.1:{}{}", target.port(), route);
+        if matches!(target, Target::Attached { .. }) {
+            let status = reqwest::Client::new()
+                .get(format!("{base}/responses"))
+                .header(reqwest::header::UPGRADE, "websocket")
+                .timeout(Duration::from_secs(5))
+                .send()
+                .await
+                .context("checking the attached recorder's Codex route")?
+                .status();
+            if status != reqwest::StatusCode::METHOD_NOT_ALLOWED {
+                bail!(
+                    "the attached recorder does not support the Codex adapter; restart it with this Blackbox version"
+                );
+            }
+        }
+        capabilities.provider_traffic = Capability {
+            state: CapabilityState::Configured,
+            detail: format!("Codex model traffic goes through {base}"),
+        };
+        capabilities.tool_lifecycle = Capability {
+            state: CapabilityState::Inferred,
+            detail: "from tool calls in recorded model traffic; Blackbox does not see tools run"
+                .into(),
+        };
+        capabilities.recovery_checkpoints = Capability {
+            state: CapabilityState::Automatic,
+            detail: "before launch, and before each model request that offers tools".into(),
+        };
+        Some(base)
+    } else {
+        None
+    };
+    if agent == Agent::Gemini {
+        let (name, route) = gemini_route(&project)?;
+        // Gemini CLI's gateway mode reads GEMINI_API_KEY, even when its
+        // ordinary API-key mode was configured with GOOGLE_API_KEY.
+        if name == "GOOGLE_GEMINI_BASE_URL"
+            && !std::env::var_os("GEMINI_API_KEY").is_some_and(|value| !value.is_empty())
+        {
+            let key = std::env::var("GOOGLE_API_KEY")
+                .ok()
+                .filter(|value| !value.is_empty())
+                .context(
+                    "Gemini API-key mode needs GEMINI_API_KEY or GOOGLE_API_KEY in the environment",
+                )?;
+            environment.push(("GEMINI_API_KEY".into(), key));
+        }
+        let base = format!("http://127.0.0.1:{}{}", target.port(), route);
+        if matches!(target, Target::Attached { .. }) {
+            let status = reqwest::Client::new()
+                .get(format!("{base}/__blackbox_health"))
+                .timeout(Duration::from_secs(5))
+                .send()
+                .await
+                .context("checking the attached recorder's Gemini route")?
+                .status();
+            if status != reqwest::StatusCode::NO_CONTENT {
+                bail!(
+                    "the attached recorder does not support Gemini; restart it with this Blackbox version"
+                );
+            }
+        }
+        environment.push((name.into(), base.clone()));
+        capabilities.provider_traffic = Capability {
+            state: CapabilityState::Configured,
+            detail: format!("Gemini model traffic goes through {base} using {name}"),
+        };
+        capabilities.tool_lifecycle = Capability {
+            state: CapabilityState::Inferred,
+            detail: "from tool calls in recorded model traffic; Blackbox does not see tools run"
+                .into(),
+        };
+        capabilities.recovery_checkpoints = Capability {
+            state: CapabilityState::Automatic,
+            detail: "before launch, and before each model request that offers tools".into(),
+        };
+    }
+    // A wrapped run already records into its own proxy session. Avoid a
+    // second hook-only session for the same agent invocation.
+    if capabilities.provider_traffic.state == CapabilityState::Configured {
+        environment.push(("BLACKBOX_RUN_RECORDING".into(), "1".into()));
+    }
     let (_, checkpoint) = match store.checkpoint(session_id, branch_id, "run_start").await {
         Ok(taken) => taken,
         Err(error) => {
@@ -145,10 +236,40 @@ pub async fn run(args: RunArgs) -> Result<i32> {
             checkpoint_event_id: Some(checkpoint.id),
         })
         .await?;
-    report(&target, &uid, agent, &label, checkpoint.id, &capabilities);
+    // Prefer the project's already-open dashboard. Runs still use their own
+    // recorder session so concurrent agents remain separately identifiable.
+    let dashboard = match &target {
+        Target::Owned(serving) => {
+            let port = serving.settings.port;
+            if port != 0 && port != serving.address.port() && attach(&project, port).await.is_ok() {
+                format!(
+                    "http://127.0.0.1:{port}/auth?token={}",
+                    serving.token.as_str()
+                )
+            } else {
+                serving.dashboard()
+            }
+        }
+        Target::Attached { port, .. } => {
+            let token = ApiToken::load_or_create(&project)?;
+            format!("http://127.0.0.1:{port}/auth?token={}", token.as_str())
+        }
+    };
+    report(
+        &target,
+        &uid,
+        agent,
+        &label,
+        checkpoint.id,
+        &capabilities,
+        &dashboard,
+    );
 
     let signals = Signals::install()?;
     let mut command = tokio::process::Command::new(&program);
+    if let Some(base) = codex_base {
+        command.args(["-c", &format!("openai_base_url={base:?}")]);
+    }
     command
         .args(arguments)
         .current_dir(&project)
@@ -193,10 +314,164 @@ fn resolve_program(program: &OsStr) -> Result<OsString> {
 
 fn detect(label: &str) -> Agent {
     let stem = label.strip_suffix(".exe").unwrap_or(label);
-    if stem == "claude" {
-        Agent::Claude
+    match stem {
+        "claude" => Agent::Claude,
+        "codex" => Agent::Codex,
+        "gemini" => Agent::Gemini,
+        _ => Agent::Generic,
+    }
+}
+
+fn gemini_route(project: &Path) -> Result<(&'static str, &'static str)> {
+    for key in [
+        "GOOGLE_GEMINI_BASE_URL",
+        "CODE_ASSIST_ENDPOINT",
+        "GOOGLE_VERTEX_BASE_URL",
+    ] {
+        if std::env::var_os(key).is_some_and(|value| !value.is_empty()) {
+            bail!("{key} is set; use a manually configured generic run to preserve this endpoint");
+        }
+    }
+    if std::env::var_os("GOOGLE_GENAI_USE_VERTEXAI").is_some_and(|v| v == "true") {
+        bail!("Gemini Vertex AI needs a manually configured generic run");
+    }
+    let mut selected = None;
+    let user_settings =
+        std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".gemini/settings.json"));
+    for path in user_settings
+        .into_iter()
+        .chain(std::iter::once(project.join(".gemini/settings.json")))
+    {
+        match std::fs::read_to_string(&path) {
+            Ok(text) => {
+                let value: serde_json::Value = serde_json::from_str(&text)
+                    .with_context(|| format!("reading Gemini settings {}", path.display()))?;
+                if let Some(auth) = value
+                    .pointer("/security/auth/selectedType")
+                    .and_then(serde_json::Value::as_str)
+                {
+                    selected = Some(auth.to_owned());
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("reading Gemini settings {}", path.display()));
+            }
+        }
+    }
+    if std::env::var_os("GOOGLE_GENAI_USE_GCA").is_some_and(|v| v == "true") {
+        return Ok(("CODE_ASSIST_ENDPOINT", "/gemini-code-assist"));
+    }
+    match selected.as_deref() {
+        Some("oauth-personal" | "LOGIN_WITH_GOOGLE") => {
+            Ok(("CODE_ASSIST_ENDPOINT", "/gemini-code-assist"))
+        }
+        Some("gemini-api-key" | "USE_GEMINI") => Ok(("GOOGLE_GEMINI_BASE_URL", "/gemini")),
+        None if ["GEMINI_API_KEY", "GOOGLE_API_KEY"]
+            .iter()
+            .any(|key| std::env::var_os(key).is_some_and(|v| !v.is_empty())) =>
+        {
+            Ok(("GOOGLE_GEMINI_BASE_URL", "/gemini"))
+        }
+        None => Ok(("CODE_ASSIST_ENDPOINT", "/gemini-code-assist")),
+        Some(mode) => {
+            bail!("Gemini authentication mode {mode} needs a manually configured generic run")
+        }
+    }
+}
+
+/// Pick the upstream used by the installed Codex login without reading its credentials.
+async fn codex_route(program: &OsStr, arguments: &[OsString]) -> Result<&'static str> {
+    let mut arguments = arguments.iter();
+    while let Some(argument) = arguments.next() {
+        let argument = argument.to_string_lossy();
+        if argument == "--" {
+            break;
+        }
+        if matches!(
+            argument.as_ref(),
+            "-p" | "--profile" | "--oss" | "--local-provider"
+        ) || argument.starts_with("--profile=")
+            || argument.starts_with("--local-provider=")
+            || (argument.starts_with("-p") && argument.len() > 2)
+        {
+            bail!("Codex profiles and local providers need a manually configured generic run");
+        }
+        let override_value = if argument == "-c" || argument == "--config" {
+            arguments.next().map(|value| value.to_string_lossy())
+        } else {
+            argument
+                .strip_prefix("--config=")
+                .or_else(|| {
+                    argument
+                        .strip_prefix("-c")
+                        .filter(|value| !value.is_empty())
+                })
+                .map(std::borrow::Cow::Borrowed)
+        };
+        let entry = override_value
+            .as_deref()
+            .and_then(|value| value.split_once('='));
+        if entry.is_some_and(|(key, value)| {
+            let key = key.trim();
+            (key == "model_provider"
+                && !matches!(value.trim(), "openai" | "\"openai\"" | "'openai'"))
+                || matches!(key, "openai_base_url" | "chatgpt_base_url" | "profile")
+                || key.starts_with("model_providers.")
+        }) {
+            bail!("Codex provider overrides need a manually configured generic run");
+        }
+    }
+    for key in ["OPENAI_BASE_URL", "CODEX_OPENAI_BASE_URL"] {
+        if std::env::var_os(key).is_some_and(|value| !value.is_empty()) {
+            bail!("{key} is set; use a manually configured generic run to preserve this endpoint");
+        }
+    }
+    let config_dir = std::env::var_os("CODEX_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".codex")));
+    if let Some(path) = config_dir.map(|dir| dir.join("config.toml"))
+        && path.exists()
+    {
+        let config: toml::Value = toml::from_str(&std::fs::read_to_string(&path)?)
+            .with_context(|| format!("reading Codex configuration {}", path.display()))?;
+        for key in ["openai_base_url", "chatgpt_base_url", "profile"] {
+            if config.get(key).is_some() {
+                bail!(
+                    "Codex {key} is configured; use a manually configured generic run to preserve it"
+                );
+            }
+        }
+        if config
+            .get("model_provider")
+            .is_some_and(|provider| provider.as_str() != Some("openai"))
+        {
+            bail!(
+                "Codex model_provider is configured; use a manually configured generic run to preserve it"
+            );
+        }
+    }
+    let output = tokio::time::timeout(
+        Duration::from_secs(10),
+        tokio::process::Command::new(program)
+            .args(["login", "status"])
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .context("checking Codex login timed out")??;
+    let status = format!(
+        "{} {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    if output.status.success() && status.contains("ChatGPT") {
+        Ok("/codex")
+    } else if output.status.success() && status.contains("API key") {
+        Ok("/codex-api")
     } else {
-        Agent::Generic
+        bail!("could not determine Codex login mode; sign in and retry")
     }
 }
 
@@ -334,6 +609,7 @@ fn report(
     label: &str,
     checkpoint: i64,
     capabilities: &RunCapabilities,
+    dashboard: &str,
 ) {
     let (session, _) = target.session_branch();
     let recorder = match target {
@@ -364,9 +640,7 @@ fn report(
             .unwrap_or_default();
         lines.push(format!("  {name:<22}{state:<16}{}", capability.detail));
     }
-    if let Target::Owned(serving) = target {
-        lines.push(format!("  {:<22}{}", "Dashboard", serving.dashboard()));
-    }
+    lines.push(format!("  {:<22}{dashboard}", "Dashboard"));
     eprintln!("{}\n", lines.join("\n"));
 }
 

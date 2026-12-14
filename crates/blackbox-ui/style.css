@@ -127,6 +127,7 @@ h2 { font-size: var(--text-md); font-weight: 600; }
 .point:hover { background: var(--surface-hover); }
 .point i, .legend i { display: block; width: 9px; height: 9px; border-radius: 50%; background: var(--surface); border: 1.7px solid var(--accent); }
 .point[data-kind=Response] i, .legend .res { background: var(--response); border-color: var(--response); }
+.point[data-kind=Activity] i, .legend .agent { background: var(--accent); border-color: var(--accent); border-radius: 2px; }
 .point[data-kind=Checkpoint] i, .legend .snap { border-radius: 2px; transform: rotate(45deg); border-color: var(--checkpoint); background: var(--checkpoint-soft); }
 .point.active { border: 1px solid var(--accent); background: var(--accent-soft); }
 .point.active i { border-color: var(--accent); }

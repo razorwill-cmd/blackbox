@@ -433,6 +433,15 @@ impl Store {
             let key = if is_request {
                 let provider: Option<String> = row.try_get("provider")?;
                 let model: Option<String> = row.try_get("model")?;
+                let path: Option<String> = row.try_get("path")?;
+                let model = model.or_else(|| {
+                    if provider.as_deref() != Some("gemini") {
+                        return None;
+                    }
+                    let path = path.as_deref()?.split('?').next()?;
+                    let name = path.split("/models/").nth(1)?.split(':').next()?;
+                    (!name.is_empty()).then(|| name.to_owned())
+                });
                 let key = (
                     provider.unwrap_or_else(|| "unknown".into()),
                     model.filter(|m| !m.is_empty() && m.chars().count() <= 200),

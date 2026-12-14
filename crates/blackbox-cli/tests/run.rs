@@ -257,6 +257,7 @@ async fn the_claude_adapter_records_its_traffic_in_the_run_session() {
         .map(|event| match &event.kind {
             EventKind::Request { provider, .. } => format!("request {provider}"),
             EventKind::Response { .. } => "response".into(),
+            EventKind::Activity { .. } => "activity".into(),
             EventKind::Snapshot => "snapshot".into(),
         })
         .collect();
@@ -353,4 +354,243 @@ fn attaching_uses_only_a_recorder_of_the_same_project() {
         .unwrap();
     assert!(!closed.status.success());
     assert!(stderr(&closed).contains("no Blackbox recorder answered"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn codex_adapter_routes_api_key_traffic_and_captures_tool_checkpoint() {
+    use axum::{Json, Router, routing::post};
+    let project = tempdir().unwrap();
+    let tools = tempdir().unwrap();
+    let config_home = tempdir().unwrap();
+    let app = Router::new().route(
+        "/v1/responses",
+        post(|| async {
+            Json(serde_json::json!({
+                "model": "example",
+                "usage": {"input_tokens": 5, "output_tokens": 2}
+            }))
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    fs::create_dir_all(project.path().join(".blackbox")).unwrap();
+    fs::write(
+        project.path().join(".blackbox/config.toml"),
+        format!("[upstreams]\nopenai = \"http://{addr}\"\n"),
+    )
+    .unwrap();
+    let codex = script(
+        tools.path(),
+        "codex",
+        r#"
+if [ "$1" = login ]; then echo "Logged in using an API key" >&2; exit 0; fi
+[ "$1" = -c ] || exit 10
+base=${2#openai_base_url=}
+base=${base#\"}
+base=${base%\"}
+[ "$3" = exec ] || exit 11
+curl -sf -H 'content-type: application/json' -d '{"tools":[{"type":"function","name":"edit"}]}' "$base/responses" >/dev/null
+"#,
+    );
+    let mut command = blackbox(project.path());
+    command
+        .env("CODEX_HOME", config_home.path())
+        .env_remove("OPENAI_BASE_URL")
+        .env_remove("CODEX_OPENAI_BASE_URL")
+        .args(["run", "--"])
+        .arg(codex)
+        .arg("exec");
+    let output = tokio::task::spawn_blocking(move || command.output())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    let [run] = runs(project.path()).try_into().unwrap();
+    assert_eq!(run.adapter, "codex");
+    assert_eq!(
+        run.capabilities.provider_traffic.state,
+        CapabilityState::Configured
+    );
+    let store = blackbox_store::Store::open_existing(project.path())
+        .await
+        .unwrap();
+    let events = store.events(run.session_id.unwrap()).await.unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event.kind, EventKind::Snapshot))
+            .count(),
+        2
+    );
+    assert!(events.iter().any(
+        |event| matches!(&event.kind, EventKind::Response { usage: Some(usage), .. }
+        if usage.input_tokens == 5 && usage.output_tokens == 2)
+    ));
+}
+
+#[test]
+fn codex_adapter_rejects_provider_overrides_before_launch() {
+    let project = tempdir().unwrap();
+    let tools = tempdir().unwrap();
+    let config_home = tempdir().unwrap();
+    let codex = script(tools.path(), "codex", "exit 99");
+    let output = blackbox(project.path())
+        .env("CODEX_HOME", config_home.path())
+        .env_remove("OPENAI_BASE_URL")
+        .env_remove("CODEX_OPENAI_BASE_URL")
+        .args(["run", "--"])
+        .arg(&codex)
+        .args(["exec", "-c", "model_provider=\"other\"", "hello"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(stderr(&output).contains("Codex provider overrides"));
+    assert!(runs(project.path()).is_empty());
+}
+
+#[test]
+fn codex_adapter_preserves_user_provider_configuration() {
+    let project = tempdir().unwrap();
+    let tools = tempdir().unwrap();
+    let config_home = tempdir().unwrap();
+    fs::write(
+        config_home.path().join("config.toml"),
+        "model_provider = \"custom\"\n",
+    )
+    .unwrap();
+    let codex = script(tools.path(), "codex", "exit 99");
+    let output = blackbox(project.path())
+        .env("CODEX_HOME", config_home.path())
+        .env_remove("OPENAI_BASE_URL")
+        .env_remove("CODEX_OPENAI_BASE_URL")
+        .args(["run", "--"])
+        .arg(&codex)
+        .args(["exec", "hello"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(stderr(&output).contains("Codex model_provider is configured"));
+    assert!(runs(project.path()).is_empty());
+}
+
+#[test]
+fn gemini_adapter_selects_the_project_auth_mode() {
+    for (mode, name, suffix) in [
+        (
+            "oauth-personal",
+            "CODE_ASSIST_ENDPOINT",
+            "/gemini-code-assist",
+        ),
+        ("gemini-api-key", "GOOGLE_GEMINI_BASE_URL", "/gemini"),
+    ] {
+        let project = tempdir().unwrap();
+        let tools = tempdir().unwrap();
+        fs::create_dir_all(project.path().join(".gemini")).unwrap();
+        fs::write(
+            project.path().join(".gemini/settings.json"),
+            format!(r#"{{"security":{{"auth":{{"selectedType":"{mode}"}}}}}}"#),
+        )
+        .unwrap();
+        let gemini = script(
+            tools.path(),
+            "gemini",
+            r#"printf '%s\n' "${GOOGLE_GEMINI_BASE_URL-}" "${CODE_ASSIST_ENDPOINT-}""#,
+        );
+        let output = blackbox(project.path())
+            .env_remove("GOOGLE_GEMINI_BASE_URL")
+            .env_remove("CODE_ASSIST_ENDPOINT")
+            .env_remove("GOOGLE_VERTEX_BASE_URL")
+            .env_remove("GOOGLE_GENAI_USE_VERTEXAI")
+            .env_remove("GOOGLE_GENAI_USE_GCA")
+            .env("GEMINI_API_KEY", "test-key")
+            .args(["run", "--"])
+            .arg(gemini)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", stderr(&output));
+        assert!(String::from_utf8_lossy(&output.stdout).contains(suffix));
+        assert!(stderr(&output).contains(name));
+        let [run] = runs(project.path()).try_into().unwrap();
+        assert_eq!(run.adapter, "gemini");
+        assert_eq!(
+            run.capabilities.provider_traffic.state,
+            CapabilityState::Configured
+        );
+    }
+}
+
+#[test]
+fn gemini_gateway_receives_google_api_key_without_recording_it() {
+    let project = tempdir().unwrap();
+    let tools = tempdir().unwrap();
+    fs::create_dir_all(project.path().join(".gemini")).unwrap();
+    fs::write(
+        project.path().join(".gemini/settings.json"),
+        r#"{"security":{"auth":{"selectedType":"gemini-api-key"}}}"#,
+    )
+    .unwrap();
+    let gemini = script(
+        tools.path(),
+        "gemini",
+        r#"test "$GEMINI_API_KEY" = "test-private-api-key""#,
+    );
+    let output = blackbox(project.path())
+        .env_remove("GOOGLE_GEMINI_BASE_URL")
+        .env_remove("CODE_ASSIST_ENDPOINT")
+        .env_remove("GOOGLE_VERTEX_BASE_URL")
+        .env_remove("GOOGLE_GENAI_USE_VERTEXAI")
+        .env_remove("GOOGLE_GENAI_USE_GCA")
+        .env_remove("GEMINI_API_KEY")
+        .env("GOOGLE_API_KEY", "test-private-api-key")
+        .args(["run", "--"])
+        .arg(gemini)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(!stderr(&output).contains("test-private-api-key"));
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("test-private-api-key"));
+    assert!(
+        !serde_json::to_string(&runs(project.path()))
+            .unwrap()
+            .contains("test-private-api-key")
+    );
+}
+
+#[test]
+fn run_points_to_the_projects_open_dashboard_and_keeps_its_own_session() {
+    let project = tempdir().unwrap();
+    let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = free.local_addr().unwrap().port();
+    drop(free);
+    fs::create_dir_all(project.path().join(".blackbox")).unwrap();
+    fs::write(
+        project.path().join(".blackbox/config.toml"),
+        format!("port = {port}\n"),
+    )
+    .unwrap();
+    let mut start = blackbox(project.path())
+        .arg("start")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    std::io::BufRead::read_line(
+        &mut std::io::BufReader::new(start.stdout.as_mut().unwrap()),
+        &mut line,
+    )
+    .unwrap();
+    assert!(line.contains(&format!("127.0.0.1:{port}")), "{line}");
+    let output = blackbox(project.path())
+        .args(["run", "--", "true"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(stderr(&output).contains(&format!("127.0.0.1:{port}/auth?token=")));
+    let [run] = runs(project.path()).try_into().unwrap();
+    assert_eq!(run.recorder, RecorderMode::Owned);
+    assert_eq!(run.session_id, Some(2));
+    start.kill().unwrap();
+    start.wait().unwrap();
 }

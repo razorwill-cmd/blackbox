@@ -25,6 +25,7 @@ pub fn reason(kind: &EventKind) -> &'static str {
         EventKind::Snapshot => "Checkpoint",
         EventKind::Request { .. } => "Before tool use",
         EventKind::Response { .. } => "After response",
+        EventKind::Activity { .. } => "Agent activity",
     }
 }
 

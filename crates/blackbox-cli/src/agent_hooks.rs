@@ -130,6 +130,64 @@ pub fn install_all() -> Vec<(&'static str, Result<PathBuf>)> {
     ]
 }
 
+fn has_blackbox_hook(path: &Path, marker: &str) -> bool {
+    std::fs::read_to_string(path)
+        .map(|text| text.contains(marker))
+        .unwrap_or(false)
+}
+
+pub fn integration_statuses() -> Vec<blackbox_core::AgentIntegrationStatus> {
+    let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
+        return Vec::new();
+    };
+    let codex = std::env::var_os("CODEX_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".codex"))
+        .join("hooks.json");
+    let claude = std::env::var_os("CLAUDE_CONFIG_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".claude"))
+        .join("settings.json");
+    let gemini = home.join(".gemini/settings.json");
+    let antigravity = home.join(".gemini/config/hooks.json");
+
+    vec![
+        blackbox_core::AgentIntegrationStatus {
+            id: "claude".into(),
+            name: "Claude Code".into(),
+            connected: has_blackbox_hook(&claude, "agent-hook claude"),
+            description: "Automatically records Claude Code sessions, prompts, and tool actions."
+                .into(),
+            config_path: Some(claude.display().to_string()),
+            note: None,
+        },
+        blackbox_core::AgentIntegrationStatus {
+            id: "gemini".into(),
+            name: "Gemini CLI".into(),
+            connected: has_blackbox_hook(&gemini, "agent-hook gemini"),
+            description: "Automatically records Gemini CLI sessions, turns, and tool calls.".into(),
+            config_path: Some(gemini.display().to_string()),
+            note: None,
+        },
+        blackbox_core::AgentIntegrationStatus {
+            id: "codex".into(),
+            name: "Codex".into(),
+            connected: has_blackbox_hook(&codex, "agent-hook codex"),
+            description: "Automatically records Codex sessions and tool usage.".into(),
+            config_path: Some(codex.display().to_string()),
+            note: Some("In Codex, run /hooks once to trust the Blackbox hook.".into()),
+        },
+        blackbox_core::AgentIntegrationStatus {
+            id: "antigravity".into(),
+            name: "Antigravity".into(),
+            connected: has_blackbox_hook(&antigravity, "antigravity-hook"),
+            description: "Automatically records Antigravity desktop agent activity.".into(),
+            config_path: Some(antigravity.display().to_string()),
+            note: None,
+        },
+    ]
+}
+
 fn install_at(path: &Path, executable: &str, agent: Agent) -> Result<()> {
     let parent = path.parent().context("settings path has no parent")?;
     std::fs::create_dir_all(parent)?;

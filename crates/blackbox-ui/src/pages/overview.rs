@@ -1,13 +1,16 @@
-use blackbox_core::{EventKind, GuardrailStatus, ProjectEntry, SearchHit, SessionStats};
-use leptos::prelude::*;
+use blackbox_core::{
+    AgentIntegrationStatus, EventKind, GuardrailStatus, ProjectEntry, SearchHit, SessionStats,
+};
+use gloo_net::http::Request;
+use leptos::{prelude::*, task::spawn_local};
 
 use super::PageHeader;
 use crate::{
     analytics::{self, Bin},
-    app::{Icon, bounded, count, dollars, event_type, summary, time},
+    app::{Icon, Toasts, bounded, count, dollars, event_type, summary, time},
     charts::{CostLine, Ranking, Series, StackedBars},
     prefs::Preferences,
-    recorder::{Recorder, get},
+    recorder::{ApiError, Recorder, decode, get},
     route::Page,
     shell::Router,
 };
@@ -263,11 +266,15 @@ pub fn Overview(recorder: Recorder) -> impl IntoView {
         },
     ];
     view! {
-        <PageHeader title="Overview" subtitle>
+        <PageHeader title="Home" subtitle>
+            <Show when=move || prefs.welcomed.get()>
+                <button class="button ghost" on:click=move |_| prefs.welcomed.set(false)>"Show guide"</button>
+            </Show>
             <button class="button" aria-expanded=move || customizing.get().to_string() aria-controls="customize"
                 on:click=move |_| customizing.update(|c| *c = !*c)>"Customize"</button>
         </PageHeader>
-        <Show when=move || !prefs.welcomed.get()><Welcome/></Show>
+        <QuickActions recorder/>
+        <Show when=move || !prefs.welcomed.get()><Welcome recorder/></Show>
         <GuardrailBanner recorder/>
         <crate::app::OlderHistory recorder what="Charts, providers, models and recent activity cover the loaded events; the totals cover the whole session."/>
         {move || recorder.sessions_error.get().or_else(|| recorder.history_error.get())
@@ -384,24 +391,228 @@ fn Recent(recorder: Recorder) -> impl IntoView {
     }
 }
 
-/// Shown until dismissed: what Studio is for and where to start.
+/// Four big, plain-English 1-click actions so anyone can operate Blackbox immediately.
 #[component]
-fn Welcome() -> impl IntoView {
+fn QuickActions(recorder: Recorder) -> impl IntoView {
+    let router = expect_context::<Router>();
+    let toasts = expect_context::<Toasts>();
+    let saving = RwSignal::new(false);
+    let agents = LocalResource::new(|| async {
+        get::<Vec<AgentIntegrationStatus>>("/api/integrations/status")
+            .await
+            .unwrap_or_default()
+    });
+
+    let save_checkpoint = move |_| {
+        if saving.get_untracked() {
+            return;
+        }
+        let Some(session_id) = recorder.session.get_untracked() else {
+            toasts.show("No active session yet.".to_owned(), true);
+            return;
+        };
+        let Some(branch_id) = recorder
+            .branches
+            .with_untracked(|b| b.keys().next().copied())
+        else {
+            toasts.show("No active branch yet.".to_owned(), true);
+            return;
+        };
+        saving.set(true);
+        spawn_local(async move {
+            let result: Result<serde_json::Value, ApiError> = async {
+                decode(
+                    Request::post(&format!("/api/sessions/{session_id}/events"))
+                        .json(&serde_json::json!({ "branch_id": branch_id }))?
+                        .send()
+                        .await?,
+                )
+                .await
+            }
+            .await;
+            match result {
+                Ok(_) => {
+                    recorder.refresh();
+                    toasts.show(
+                        "Restore point saved! You can safely undo back to this moment anytime."
+                            .to_owned(),
+                        false,
+                    );
+                }
+                Err(e) => toasts.show(format!("Could not save restore point: {e}"), true),
+            }
+            saving.set(false);
+        });
+    };
+
+    let export_href = Memo::new(move |_| {
+        recorder
+            .session
+            .get()
+            .map(|id| format!("/api/sessions/{id}/export?format=md"))
+    });
+
+    view! {
+        <section class="quick-actions" aria-label="Quick actions">
+            <button class="quick-card primary" on:click=save_checkpoint disabled=move || saving.get() || recorder.session.get().is_none()>
+                <div class="quick-icon"><Icon name="checkpoint"/></div>
+                <div class="quick-copy">
+                    <strong>{move || if saving.get() { "Saving restore point…" } else { "Save Restore Point" }}</strong>
+                    <small>"Snapshot your files now so you can undo anytime"</small>
+                </div>
+            </button>
+
+            <button class="quick-card" on:click=move |_| router.go(Page::Checkpoints)>
+                <div class="quick-icon"><Icon name="rewind"/></div>
+                <div class="quick-copy">
+                    <strong>"Undo / Restore Files"</strong>
+                    <small>"Preview what changed and roll back safely"</small>
+                </div>
+            </button>
+
+            <button class="quick-card" on:click=move |_| router.go(Page::Integrations)>
+                <div class="quick-icon"><Icon name="plug"/></div>
+                <div class="quick-copy">
+                    <strong>"Connect AI Apps"</strong>
+                    <small>{move || {
+                        let list = agents.get().unwrap_or_default();
+                        if list.is_empty() {
+                            "1-click setup for Claude, Gemini & Codex".to_owned()
+                        } else {
+                            let ok = list.iter().filter(|a| a.connected).count();
+                            format!("{ok} of {} AI apps connected ✓", list.len())
+                        }
+                    }}</small>
+                </div>
+            </button>
+
+            {move || match export_href.get() {
+                Some(href) => view! {
+                    <a class="quick-card" href=href download="blackbox-session-report.md">
+                        <div class="quick-icon"><Icon name="file"/></div>
+                        <div class="quick-copy">
+                            <strong>"Download Report"</strong>
+                            <small>"Export a readable summary of this session"</small>
+                        </div>
+                    </a>
+                }.into_any(),
+                None => view! {
+                    <button class="quick-card" on:click=move |_| router.go(Page::Sessions)>
+                        <div class="quick-icon"><Icon name="sessions"/></div>
+                        <div class="quick-copy">
+                            <strong>"Browse Past Sessions"</strong>
+                            <small>"View and export your recorded AI runs"</small>
+                        </div>
+                    </button>
+                }.into_any(),
+            }}
+        </section>
+    }
+}
+
+/// Shown until dismissed: interactive 3-step guide so beginners never get stuck.
+#[component]
+fn Welcome(recorder: Recorder) -> impl IntoView {
     let prefs = expect_context::<Preferences>();
-    let link =
-        |page: crate::route::Page, text: &'static str| view! {<a href=page.hash()>{text}</a>};
+    let router = expect_context::<Router>();
+    let toasts = expect_context::<Toasts>();
+    let connecting = RwSignal::new(false);
+    let agents = RwSignal::new(Vec::<AgentIntegrationStatus>::new());
+
+    Effect::new(move |_| {
+        spawn_local(async move {
+            if let Ok(list) = get::<Vec<AgentIntegrationStatus>>("/api/integrations/status").await {
+                agents.set(list);
+            }
+        });
+    });
+
+    let connect_now = move |_| {
+        if connecting.get_untracked() {
+            return;
+        }
+        connecting.set(true);
+        spawn_local(async move {
+            let res: Result<Vec<AgentIntegrationStatus>, ApiError> = async {
+                decode(
+                    Request::post("/api/integrations/connect-all")
+                        .send()
+                        .await?,
+                )
+                .await
+            }
+            .await;
+            match res {
+                Ok(list) => {
+                    let ok = list.iter().filter(|a| a.connected).count();
+                    agents.set(list);
+                    toasts.show(format!("Connected {ok} AI apps automatically!"), false);
+                }
+                Err(e) => toasts.show(format!("Could not connect: {e}"), true),
+            }
+            connecting.set(false);
+        });
+    };
+
+    let any_connected = Memo::new(move |_| agents.with(|l| l.iter().any(|a| a.connected)));
+    let has_events = Memo::new(move |_| recorder.events.with(|e| !e.is_empty()));
+
     view! {
         <section class="panel welcome" aria-labelledby="welcome-title">
-            <div class="panel-head"><div class="heading"><h2 id="welcome-title">"Welcome to Blackbox Studio"</h2></div>
-                <button class="button" on:click=move |_| prefs.welcomed.set(true)>"Got it"</button></div>
+            <div class="panel-head">
+                <div class="heading">
+                    <Icon name="info"/>
+                    <h2 id="welcome-title">"Welcome to Blackbox Studio"</h2>
+                </div>
+                <button class="button" on:click=move |_| prefs.welcomed.set(true)>"Hide guide"</button>
+            </div>
             <div class="pad">
-                <p class="note">"Blackbox records what your coding agent sends and receives, and checkpoints the project so you can see what changed and restore an earlier state. Everything stays on this computer."</p>
-                <ol>
-                    <li>{link(crate::route::Page::Integrations, "Connect an agent")}" — copy the setup for Claude Code, an OpenAI-compatible client or llama.cpp."</li>
-                    <li>{link(crate::route::Page::Timeline, "Watch the timeline")}" — requests, responses and checkpoints appear as they happen."</li>
-                    <li>{link(crate::route::Page::Checkpoints, "Review checkpoints")}" — compare snapshots and preview a restore before confirming it."</li>
-                </ol>
-                <p class="note">"Press "<kbd>"Ctrl K"</kbd>" (or "<kbd>"⌘ K"</kbd>") to search pages, sessions and events, and "<kbd>"?"</kbd>" for keyboard shortcuts."</p>
+                <p class="note">
+                    "Think of Blackbox as a "<strong>"dashcam and undo button for your AI coding tools"</strong>
+                    ". Everything stays 100% private on this computer."
+                </p>
+                <div class="setup-steps">
+                    <div class="setup-step done">
+                        <span class="step-badge">"1"</span>
+                        <div class="step-body">
+                            <strong>"Blackbox is running locally"</strong>
+                            <small>"Recording safely on your computer — nothing is uploaded anywhere."</small>
+                        </div>
+                        <span class="status-pill" data-ok="true">"Ready ✓"</span>
+                    </div>
+
+                    <div class="setup-step" class:done=move || any_connected.get()>
+                        <span class="step-badge">"2"</span>
+                        <div class="step-body">
+                            <strong>"Connect your AI coding apps"</strong>
+                            <small>"Link Claude Code, Gemini CLI, Codex, and Antigravity with one click."</small>
+                        </div>
+                        {move || if any_connected.get() {
+                            view! {
+                                <button class="button ghost" on:click=move |_| router.go(Page::Integrations)>
+                                    "Connected ✓ · Manage"
+                                </button>
+                            }.into_any()
+                        } else {
+                            view! {
+                                <button class="action" on:click=connect_now disabled=move || connecting.get()>
+                                    {move || if connecting.get() { "Connecting…" } else { "1-Click Connect" }}
+                                </button>
+                            }.into_any()
+                        }}
+                    </div>
+
+                    <div class="setup-step" class:done=move || has_events.get()>
+                        <span class="step-badge">"3"</span>
+                        <div class="step-body">
+                            <strong>"Watch your AI work & undo mistakes anytime"</strong>
+                            <small>"Every tool action and restore point shows up live on the Activity Timeline."</small>
+                        </div>
+                        <button class="button" on:click=move |_| router.go(Page::Timeline)>
+                            "Open Timeline"<Icon name="next"/>
+                        </button>
+                    </div>
+                </div>
             </div>
         </section>
     }

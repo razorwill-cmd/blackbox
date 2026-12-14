@@ -1,14 +1,15 @@
-//! Copyable setup for the clients Blackbox records, built from the address
-//! this page was served from and the project and executable the recorder
-//! reports. Commands are POSIX shell.
-use blackbox_core::{RecorderConfig, RecorderStatus};
-use leptos::prelude::*;
+//! Beginner-friendly 1-click AI app setup + optional manual proxy commands.
+use blackbox_core::{AgentIntegrationStatus, RecorderConfig, RecorderStatus};
+use gloo_net::http::Request;
+use leptos::{prelude::*, task::spawn_local};
 
 use super::PageHeader;
 use crate::{
-    app::{CopyButton, Icon},
-    recorder::{Recorder, get},
+    app::{CopyButton, Icon, Toasts},
+    recorder::{ApiError, Recorder, decode, get},
+    route::Page,
     setup,
+    shell::Router,
 };
 
 /// A command or value with a copy button.
@@ -26,7 +27,8 @@ fn Snippet(label: &'static str, text: String) -> impl IntoView {
 
 #[component]
 pub fn Integrations(recorder: Recorder) -> impl IntoView {
-    let _ = recorder;
+    let router = expect_context::<Router>();
+    let toasts = expect_context::<Toasts>();
     let origin = window().location().origin().unwrap_or_default();
     let status = LocalResource::new(|| async {
         get::<RecorderStatus>("/api/recorder")
@@ -34,14 +36,167 @@ pub fn Integrations(recorder: Recorder) -> impl IntoView {
             .map_err(|e| e.to_string())
     });
     let config = LocalResource::new(|| async { get::<RecorderConfig>("/api/config").await.ok() });
+
+    let agents = RwSignal::new(Vec::<AgentIntegrationStatus>::new());
+    let agents_loading = RwSignal::new(true);
+    let connecting = RwSignal::new(false);
+    let testing = RwSignal::new(false);
+    let action_error = RwSignal::new(None::<String>);
+
+    Effect::new(move |_| {
+        spawn_local(async move {
+            match get::<Vec<AgentIntegrationStatus>>("/api/integrations/status").await {
+                Ok(list) => agents.set(list),
+                Err(e) => {
+                    action_error.set(Some(format!("Could not check AI app connections: {e}")))
+                }
+            }
+            agents_loading.set(false);
+        });
+    });
+
+    let connect_all = move |_| {
+        if connecting.get_untracked() {
+            return;
+        }
+        connecting.set(true);
+        action_error.set(None);
+        spawn_local(async move {
+            let result: Result<Vec<AgentIntegrationStatus>, ApiError> = async {
+                decode(
+                    Request::post("/api/integrations/connect-all")
+                        .send()
+                        .await?,
+                )
+                .await
+            }
+            .await;
+            match result {
+                Ok(list) => {
+                    let count = list.iter().filter(|a| a.connected).count();
+                    let total = list.len();
+                    agents.set(list);
+                    toasts.show(
+                        format!("Connected {count} of {total} AI apps automatically!"),
+                        false,
+                    );
+                }
+                Err(e) => action_error.set(Some(format!("Could not connect AI apps: {e}"))),
+            }
+            connecting.set(false);
+        });
+    };
+
+    let send_test = move |_| {
+        if testing.get_untracked() {
+            return;
+        }
+        testing.set(true);
+        action_error.set(None);
+        spawn_local(async move {
+            let result: Result<(), ApiError> = async {
+                let response = Request::post("/api/integrations/test-event").send().await?;
+                if response.ok() {
+                    Ok(())
+                } else {
+                    Err(ApiError::Http(response.status(), response.status_text()))
+                }
+            }
+            .await;
+            match result {
+                Ok(()) => {
+                    recorder.refresh();
+                    toasts.show(
+                        "Test event recorded! Open Timeline to see it live.".to_owned(),
+                        false,
+                    );
+                }
+                Err(e) => action_error.set(Some(format!("Could not send test event: {e}"))),
+            }
+            testing.set(false);
+        });
+    };
+
+    let connected_count =
+        Memo::new(move |_| agents.with(|list| list.iter().filter(|a| a.connected).count()));
+    let total_count = Memo::new(move |_| agents.with(Vec::len));
     let o = origin.clone();
+
     view! {
-        <PageHeader title="Integrations" subtitle=Signal::derive(move || format!("This recorder listens at {o}"))/>
-        <p class="note">"Agents keep their usual provider credentials: Blackbox passes them through and records the traffic. "
-            "Commands below are for a POSIX shell (macOS, Linux, WSL) and use this recorder's real address."</p>
+        <PageHeader
+            title="Connect AI Apps"
+            subtitle=Signal::derive(move || format!("Automatic 1-click setup for your AI coding tools · listening locally at {o}"))
+        >
+            <button class="action" on:click=connect_all disabled=move || connecting.get()>
+                <Icon name="plug"/>
+                {move || if connecting.get() { "Connecting…" } else { "Connect All AI Apps (1-Click)" }}
+            </button>
+            <button class="button" on:click=send_test disabled=move || testing.get()>
+                <Icon name="check"/>
+                {move || if testing.get() { "Sending…" } else { "Send Test Event" }}
+            </button>
+        </PageHeader>
+
+        {move || action_error.get().map(|err| view! {
+            <div class="banner danger" role="alert">{err}</div>
+        })}
+
+        <section class="panel easy-connect-panel" aria-labelledby="easy-connect-title">
+            <div class="panel-head">
+                <div class="heading">
+                    <Icon name="plug"/>
+                    <h2 id="easy-connect-title">"1-Click Automatic Connection"</h2>
+                </div>
+                <span class="status-pill" data-ok=move || (total_count.get() > 0 && connected_count.get() == total_count.get()).to_string()>
+                    {move || if agents_loading.get() {
+                        "Checking…".to_owned()
+                    } else {
+                        format!("{} of {} connected", connected_count.get(), total_count.get())
+                    }}
+                </span>
+            </div>
+            <div class="pad">
+                <p class="note">
+                    "Click "<strong>"Connect All AI Apps (1-Click)"</strong>" above and Blackbox automatically hooks into your installed AI assistants. "
+                    "Your API keys and code never leave this computer. Restart an open AI app once after connecting."
+                </p>
+                <div class="agent-grid">
+                    {move || agents.get().into_iter().map(|agent| {
+                        let connected = agent.connected;
+                        view! {
+                            <div class="agent-card" class:connected=connected>
+                                <div class="agent-card-top">
+                                    <strong>{agent.name}</strong>
+                                    <span class="status-pill" data-ok=connected.to_string()>
+                                        {if connected { "Connected ✓" } else { "Not connected" }}
+                                    </span>
+                                </div>
+                                <p class="agent-desc">{agent.description}</p>
+                                {agent.note.map(|n| view! { <small class="agent-note">{n}</small> })}
+                            </div>
+                        }
+                    }).collect_view()}
+                </div>
+                <div class="easy-footer">
+                    <small>"Want to verify recording works right now? Press "<strong>"Send Test Event"</strong>" and check the live feed."</small>
+                    <a class="button ghost" href=Page::Timeline.hash() on:click=move |ev| { ev.prevent_default(); router.go(Page::Timeline); }>
+                        "Open Activity Timeline"<Icon name="next"/>
+                    </a>
+                </div>
+            </div>
+        </section>
+
+        <div class="section-divider">
+            <h2>"Advanced: Full Traffic Proxy & Manual Setup (Optional)"</h2>
+            <p class="note">
+                "Automatic hooks above record sessions and tool activity with zero effort. "
+                "Use the optional commands below only if you also want full token counts, USD cost tracking, and raw prompt/response recording."
+            </p>
+        </div>
+
         <div class="integrations">
             <section class="panel" aria-label="Claude Code">
-                <div class="panel-head"><div class="heading"><Icon name="code"/><h2>"Claude Code"</h2></div></div>
+                <div class="panel-head"><div class="heading"><Icon name="code"/><h2>"Claude Code (Full Traffic & Checkpoints)"</h2></div></div>
                 <div class="pad">
                     <h3>"Record its API traffic"</h3>
                     <p>"Start Claude Code with its Anthropic API requests sent through this recorder."</p>
@@ -74,7 +229,7 @@ pub fn Integrations(recorder: Recorder) -> impl IntoView {
                 </div>
             </section>
             <section class="panel" aria-label="llama.cpp">
-                <div class="panel-head"><div class="heading"><Icon name="code"/><h2>"llama.cpp"</h2></div></div>
+                <div class="panel-head"><div class="heading"><Icon name="code"/><h2>"llama.cpp (Local Models)"</h2></div></div>
                 <div class="pad">
                     <p>"Point an OpenAI-compatible client at this base URL. Native llama.cpp paths such as "<code>"/llama/completion"</code>" are forwarded too."</p>
                     <Snippet label="Base URL" text=setup::llama_base(&origin)/>

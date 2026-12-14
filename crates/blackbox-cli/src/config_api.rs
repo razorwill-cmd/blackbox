@@ -12,9 +12,11 @@ use axum::{
     Json, Router,
     extract::State,
     http::{HeaderMap, StatusCode, header::IF_MATCH},
-    routing::get,
+    routing::{get, post},
 };
-use blackbox_core::{GuardrailAlert, GuardrailStatus, ProjectEntry, RecorderConfig};
+use blackbox_core::{
+    AgentIntegrationStatus, GuardrailAlert, GuardrailStatus, ProjectEntry, RecorderConfig,
+};
 use blackbox_proxy::ApiToken;
 use serde::Serialize;
 
@@ -53,9 +55,65 @@ pub fn routes(state: ConfigState, token: ApiToken) -> Router {
             .route("/api/config", get(read).put(write))
             .route("/api/projects", get(projects))
             .route("/api/guardrails", get(guardrails))
+            .route("/api/integrations/status", get(integrations_status))
+            .route("/api/integrations/connect-all", post(connect_all_agents))
+            .route("/api/integrations/test-event", post(send_test_event))
             .with_state(state),
         token,
     )
+}
+
+async fn integrations_status() -> Result<Json<Vec<AgentIntegrationStatus>>, Failure> {
+    let statuses = tokio::task::spawn_blocking(crate::agent_hooks::integration_statuses)
+        .await
+        .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(statuses))
+}
+
+async fn connect_all_agents() -> Result<Json<Vec<AgentIntegrationStatus>>, Failure> {
+    let statuses = tokio::task::spawn_blocking(|| {
+        let results = crate::agent_hooks::install_all();
+        let mut statuses = crate::agent_hooks::integration_statuses();
+        for (name, res) in results {
+            if let Err(err) = res
+                && let Some(item) = statuses.iter_mut().find(|s| s.name == name)
+            {
+                item.note = Some(format!("Setup note: {err}"));
+            }
+        }
+        statuses
+    })
+    .await
+    .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(statuses))
+}
+
+async fn send_test_event(State(state): State<ConfigState>) -> Result<StatusCode, Failure> {
+    let branches = state
+        .store
+        .branches(state.session_id)
+        .await
+        .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let branch_id = branches
+        .first()
+        .map(|b| b.id)
+        .ok_or_else(|| fail(StatusCode::NOT_FOUND, "active branch not found"))?;
+    let _ = state
+        .store
+        .log_event(
+            state.session_id,
+            branch_id,
+            blackbox_core::EventKind::Activity {
+                app: "Blackbox".into(),
+                event: "QuickCheck".into(),
+                model: None,
+                tool: Some("Connection Verified".into()),
+            },
+            None,
+        )
+        .await
+        .map_err(|e| fail(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn projects() -> Json<Vec<ProjectEntry>> {

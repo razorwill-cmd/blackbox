@@ -660,6 +660,17 @@ pub struct ProjectEntry {
     pub last_seen_ms: i64,
 }
 
+/// Connection status of a supported coding agent's automatic hooks.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentIntegrationStatus {
+    pub id: String,
+    pub name: String,
+    pub connected: bool,
+    pub description: String,
+    pub config_path: Option<String>,
+    pub note: Option<String>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

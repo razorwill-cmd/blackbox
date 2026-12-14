@@ -79,25 +79,74 @@ pub fn Icon(name: &'static str) -> impl IntoView {
     view! {<svg class="icon" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d=path/></svg>}
 }
 
-/// One line describing what an event is, for lists and tooltips.
+/// One plain-English line describing what an event is, for lists and tooltips.
 pub fn summary(event: &Event) -> String {
     match &event.kind {
-        EventKind::Request { provider, .. } => match &event.http {
-            Some(http) => format!("{provider} · {} {}", http.method, http.path_and_query),
-            None => provider.clone(),
-        },
-        EventKind::Response {
-            status, request_id, ..
-        } => {
-            format!("HTTP {status} · answers #{request_id}")
+        EventKind::Request { provider, .. } => {
+            let nice = match provider.as_str() {
+                "anthropic" => "Claude (Anthropic)",
+                "openai" => "OpenAI",
+                "codex" | "codex-api" => "Codex",
+                "gemini" | "gemini-code-assist" => "Gemini",
+                "llama" => "Local Model (llama.cpp)",
+                other => other,
+            };
+            match &event.http {
+                Some(http) => format!(
+                    "Sent request to {nice} ({} {})",
+                    http.method, http.path_and_query
+                ),
+                None => format!("Sent request to {nice}"),
+            }
         }
-        EventKind::Snapshot => "Workspace checkpoint".into(),
+        EventKind::Response {
+            status,
+            request_id,
+            usage,
+            ..
+        } => {
+            let tokens = usage
+                .as_ref()
+                .map(|u| u.input_tokens.saturating_add(u.output_tokens))
+                .filter(|&t| t > 0)
+                .map(|t| format!(" · {} tokens", count(t)))
+                .unwrap_or_default();
+            if *status >= 400 {
+                format!("Error HTTP {status} (reply to #{request_id}{tokens})")
+            } else {
+                format!("AI replied (HTTP {status}{tokens})")
+            }
+        }
+        EventKind::Snapshot => "Saved a workspace restore point".into(),
         EventKind::Activity {
             app, event, tool, ..
-        } => match tool {
-            Some(tool) => format!("{app} · {event} · {tool}"),
-            None => format!("{app} · {event}"),
+        } => match (event.as_str(), tool.as_deref()) {
+            ("SessionStart", _) => format!("{app} started a new session"),
+            ("SessionEnd", _) => format!("{app} ended the session"),
+            ("BeforeAgent" | "UserPromptSubmit", _) => format!("{app} started working on a prompt"),
+            ("AfterAgent" | "Stop", _) => format!("{app} finished its turn"),
+            ("AfterTool" | "PostToolUse", Some(t)) => format!("{app} used tool: {t}"),
+            ("PostToolUseFailure", Some(t)) => format!("{app} tool failed: {t}"),
+            ("QuickCheck", Some(t)) => format!("{app}: {t}"),
+            (_, Some(t)) => format!("{app} · {event} · {t}"),
+            (_, None) => format!("{app} · {event}"),
         },
+    }
+}
+
+/// Turn raw internal session names (which often contain long UUIDs) into clean labels.
+pub fn friendly_session_name(name: &str, id: i64, is_recording: bool) -> String {
+    let base = if let Some(rest) = name.strip_prefix("Run · ") {
+        rest.split(" · ").next().unwrap_or(rest)
+    } else if name == "Proxy" {
+        "Live Session"
+    } else {
+        name
+    };
+    if is_recording {
+        format!("{base} · #{id} (Live)")
+    } else {
+        format!("{base} · #{id}")
     }
 }
 

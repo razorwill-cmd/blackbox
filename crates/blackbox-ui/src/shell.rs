@@ -2,11 +2,11 @@
 use leptos::{ev, prelude::*};
 
 use crate::{
-    app::{Capture, Icon, time},
+    app::{Capture, Icon, friendly_session_name, time},
     pages,
     prefs::{Preferences, Theme},
     recorder::Recorder,
-    route::{NAVIGATION, Page},
+    route::Page,
 };
 
 /// Where the dashboard is, kept in the location hash.
@@ -112,20 +112,22 @@ fn connection_state(recorder: Recorder) -> (&'static str, &'static str) {
 #[component]
 fn BranchSelect(recorder: Recorder) -> impl IntoView {
     view! {
-        <label class="field select-field branch-field">
-            <Icon name="branch"/><span class="sr-only">"Branch"</span>
-            <select aria-label="Branch" disabled={move || recorder.branches.with(|b| b.len() < 2)}
-                on:change=move |ev| {
-                    recorder.branch.set(event_target_value(&ev).parse().ok());
-                    recorder.cursor.set(None);
-                }>
-                <option value="" selected=move || recorder.branch.get().is_none()>"All branches"</option>
-                {move || recorder.branches.with(|branches| branches.values().map(|b| {
-                    let id = b.id;
-                    view!{<option value=id selected=move || recorder.branch.get() == Some(id)>{b.name.clone()}</option>}
-                }).collect_view())}
-            </select>
-        </label>
+        <Show when=move || recorder.branches.with(|b| b.len() >= 2)>
+            <label class="field select-field branch-field">
+                <Icon name="branch"/><span class="sr-only">"Branch"</span>
+                <select aria-label="Branch"
+                    on:change=move |ev| {
+                        recorder.branch.set(event_target_value(&ev).parse().ok());
+                        recorder.cursor.set(None);
+                    }>
+                    <option value="" selected=move || recorder.branch.get().is_none()>"All branches"</option>
+                    {move || recorder.branches.with(|branches| branches.values().map(|b| {
+                        let id = b.id;
+                        view!{<option value=id selected=move || recorder.branch.get() == Some(id)>{b.name.clone()}</option>}
+                    }).collect_view())}
+                </select>
+            </label>
+        </Show>
     }
 }
 
@@ -165,7 +167,10 @@ fn Toolbar(recorder: Recorder, drawer: RwSignal<bool>) -> impl IntoView {
                             recorder.sessions.with(|sessions| sessions.values().rev().map(|session| {
                                 let id = session.id;
                                 let name = session.name.clone();
-                                view!{<option value=id selected=move || recorder.session.get() == Some(id)>{move || format!("{name} · #{id}{}", if recorder.recording.get() == Some(id) { " · recording" } else { "" })}</option>}
+                                let tooltip = name.clone();
+                                view!{<option value=id title=tooltip selected=move || recorder.session.get() == Some(id)>
+                                    {move || friendly_session_name(&name, id, recorder.recording.get() == Some(id))}
+                                </option>}
                             }).collect_view()).into_any()
                         }}
                     </select>
@@ -189,21 +194,56 @@ fn Toolbar(recorder: Recorder, drawer: RwSignal<bool>) -> impl IntoView {
 
 #[component]
 fn Sidebar(router: Router, prefs: Preferences, recorder: Recorder) -> impl IntoView {
+    let show_advanced = RwSignal::new(false);
+    // Automatically expand advanced tools if the user opens an advanced page directly.
+    Effect::new(move |_| {
+        if router.page.get().is_advanced() {
+            show_advanced.set(true);
+        }
+    });
+    let core_pages = [
+        Page::Overview,
+        Page::Timeline,
+        Page::Checkpoints,
+        Page::Integrations,
+        Page::Sessions,
+        Page::Usage,
+    ];
+    let advanced_pages = [
+        Page::Recorder,
+        Page::Privacy,
+        Page::Storage,
+        Page::Settings,
+        Page::About,
+    ];
     view! {
         <nav class="sidebar" aria-label="Main">
             // On narrow screens the toolbar has no room for these.
             <div class="drawer-controls"><BranchSelect recorder/><ThemeSelect/></div>
-            {NAVIGATION.iter().map(|section| view!{
-                <div class="nav-section">
-                    <h2 class="nav-title">{section.title}</h2>
-                    <ul>{section.pages.iter().map(|&page| view!{
-                        <li><a class="nav-item" href=page.hash() title=page.title()
+            <div class="nav-section">
+                <h2 class="nav-title">"Essentials"</h2>
+                <ul>{core_pages.into_iter().map(|page| view!{
+                    <li><a class="nav-item" href=page.hash() title=page.hint()
+                        aria-current=move || (router.page.get() == page).then_some("page")
+                        on:click=move |ev| { ev.prevent_default(); router.go(page); }>
+                        <Icon name=page.icon()/><span class="nav-label">{page.title()}</span></a></li>
+                }).collect_view()}</ul>
+            </div>
+            <div class="nav-section">
+                <button class="nav-item advanced-toggle" aria-expanded=move || show_advanced.get().to_string()
+                    on:click=move |_| show_advanced.update(|v| *v = !*v)>
+                    <Icon name="gear"/>
+                    <span class="nav-label">{move || if show_advanced.get() { "Hide advanced" } else { "More tools…" }}</span>
+                </button>
+                <Show when=move || show_advanced.get()>
+                    <ul>{advanced_pages.into_iter().map(|page| view!{
+                        <li><a class="nav-item" href=page.hash() title=page.hint()
                             aria-current=move || (router.page.get() == page).then_some("page")
                             on:click=move |ev| { ev.prevent_default(); router.go(page); }>
                             <Icon name=page.icon()/><span class="nav-label">{page.title()}</span></a></li>
                     }).collect_view()}</ul>
-                </div>
-            }).collect_view()}
+                </Show>
+            </div>
             <button class="nav-item collapse-toggle" aria-pressed=move || prefs.sidebar_collapsed.get().to_string()
                 title=move || if prefs.sidebar_collapsed.get() { "Expand sidebar" } else { "Collapse sidebar" }
                 on:click=move |_| prefs.sidebar_collapsed.update(|c| *c = !*c)>

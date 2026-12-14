@@ -21,6 +21,7 @@ pub enum Page {
 
 /// A titled group of sidebar destinations.
 pub struct Section {
+    #[allow(dead_code)]
     pub title: &'static str,
     pub pages: &'static [Page],
 }
@@ -68,18 +69,42 @@ impl Page {
 
     pub const fn title(self) -> &'static str {
         match self {
-            Self::Overview => "Overview",
-            Self::Sessions => "Sessions",
-            Self::Timeline => "Timeline",
-            Self::Usage => "Tokens & cost",
-            Self::Recorder => "Recorder health",
-            Self::Checkpoints => "Checkpoints",
-            Self::Privacy => "Privacy",
-            Self::Storage => "Storage",
-            Self::Integrations => "Integrations",
+            Self::Overview => "Home",
+            Self::Sessions => "Sessions & Reports",
+            Self::Timeline => "Activity Timeline",
+            Self::Usage => "Tokens & Cost",
+            Self::Recorder => "System Health",
+            Self::Checkpoints => "Undo & Restore",
+            Self::Privacy => "Privacy & Safety",
+            Self::Storage => "Disk & Cleanup",
+            Self::Integrations => "Connect AI Apps",
             Self::Settings => "Settings",
             Self::About => "About Blackbox",
         }
+    }
+
+    pub const fn hint(self) -> &'static str {
+        match self {
+            Self::Overview => "Quick actions, setup guide, and live summary",
+            Self::Sessions => "Browse past AI runs and download readable reports",
+            Self::Timeline => "Watch every AI step, tool call, and restore point live",
+            Self::Usage => "See token counts and estimated AI spend",
+            Self::Recorder => "Check proxy health, memory, and live connections",
+            Self::Checkpoints => "Preview file changes and safely undo AI edits",
+            Self::Privacy => "See what stays private and what secrets are masked",
+            Self::Storage => "Check disk usage and clean up old snapshots",
+            Self::Integrations => "1-click setup for Claude Code, Gemini, Codex & Antigravity",
+            Self::Settings => "Configure theme, clock, port, and budget guardrails",
+            Self::About => "Version details and documentation",
+        }
+    }
+
+    /// True for deeper technical pages that beginners don't need every day.
+    pub const fn is_advanced(self) -> bool {
+        matches!(
+            self,
+            Self::Recorder | Self::Privacy | Self::Storage | Self::Settings | Self::About
+        )
     }
 
     /// The icon name used in navigation.
